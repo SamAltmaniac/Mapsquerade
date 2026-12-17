@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+*.tmp
+result
+result-*
+node_modules/

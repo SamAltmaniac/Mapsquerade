@@ -1,0 +1,998 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Map viewer</title>
+<!--
+  Local viewer for the GeoJSON written by mymaps_export.py.
+
+  Serve this folder over HTTP (browsers block fetch() on file:// pages):
+      python3 -m http.server 8080 --bind 127.0.0.1
+  then open http://localhost:8080/viewer.html
+
+  URL options:
+      ?data=path/to/file.geojson   data file (default data/map.geojson)
+      ?refresh=300                 seconds between checks for new data
+      ?q=...                       search or SQL to apply on load
+      ?router=URL                  OSRM server to use for every travel mode
+                                   (e.g. http://localhost:5000); "none" for
+                                   straight-line estimates with no requests
+
+  Search box:
+      plain words            match places containing every word, in any field
+      a condition            Rating >= 4 AND layer = 'Cafes' ORDER BY name
+      a full query           SELECT layer, count(*) FROM places GROUP BY layer
+  SQL runs in SQLite (sql.js) against one table, `places`, rebuilt from the
+  data on every refresh. A full query filters the map when it returns `id`.
+
+  Routing (the Route button): add stops from a place's popup, from a search
+  result ("Route these"), or by long-pressing the map while the panel is open.
+  "Optimise order" solves the visiting order (routing.js); directions and
+  travel times come from an OSRM server, to which the stop coordinates are sent.
+-->
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/leaflet@1.9.4/dist/leaflet.css">
+<style>
+  :root { --ink: #1c2430; --muted: #5b6675; --line: #dfe3e8; --accent: #0b6fb8; --bad: #a4260e;
+          --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace; }
+  html, body, #map { height: 100%; margin: 0; }
+  body { font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; color: var(--ink); }
+  button { font: inherit; color: inherit; cursor: pointer; }
+  .card { background: rgba(255, 255, 255, .96); border-radius: 8px; box-shadow: 0 1px 5px rgba(0, 0, 0, .28); }
+
+  /* query bar */
+  #query { position: absolute; top: 10px; left: 58px; right: 62px; max-width: 640px; z-index: 1001; }
+  #qform { display: flex; gap: 6px; }
+  #q { flex: 1; min-width: 0; height: 40px; box-sizing: border-box; padding: 0 12px; border: 0; outline-offset: 1px;
+       font: 16px/1 var(--mono); color: var(--ink); }
+  #q::placeholder { font-family: system-ui, sans-serif; color: var(--muted); }
+  #fieldsBtn { height: 40px; padding: 0 12px; border: 0; }
+  #fieldsBtn[aria-expanded="true"] { background: var(--ink); color: #fff; }
+  #help, #qerror { margin-top: 6px; padding: 10px 12px; }
+  #help h4 { margin: 0 0 6px; font-size: 12px; font-weight: 600; color: var(--muted); text-transform: uppercase; letter-spacing: .04em; }
+  #help h4:not(:first-child) { margin-top: 12px; }
+  #help p { margin: 0 0 6px; color: var(--muted); font-size: 13px; }
+  #chips { display: flex; flex-wrap: wrap; gap: 6px; max-height: 22vh; overflow: auto; }
+  #chips button { border: 1px solid var(--line); background: #fff; border-radius: 999px; padding: 3px 10px; font: 13px var(--mono); }
+  #examples button { display: block; width: 100%; text-align: left; border: 0; background: none; padding: 5px 0;
+                     font: 13px var(--mono); color: var(--accent); overflow-wrap: anywhere; }
+  #qerror { background: #fff1ee; color: var(--bad); font: 13px/1.4 var(--mono); overflow-wrap: anywhere; }
+
+  /* bottom dock: results above status */
+  #dock { position: absolute; left: 10px; bottom: 26px; z-index: 1001; width: min(calc(100vw - 20px), 760px);
+          display: flex; flex-direction: column; align-items: flex-start; gap: 8px; pointer-events: none; }
+  #dock > * { pointer-events: auto; }
+  #results { align-self: stretch; overflow: hidden; }
+  #results header { display: flex; align-items: center; gap: 10px; padding: 7px 8px 7px 12px; border-bottom: 1px solid var(--line); }
+  #rsummary { flex: 1; min-width: 0; font-weight: 600; }
+  #rsummary small { font-weight: 400; color: var(--muted); }
+  #rscroll { max-height: 32vh; overflow: auto; }
+  #rtable { border-collapse: collapse; font-size: 13px; min-width: 100%; }
+  #rtable th { position: sticky; top: 0; background: #f4f6f8; text-align: left; font-weight: 600; color: var(--muted); white-space: nowrap; }
+  #rtable th, #rtable td { padding: 5px 12px; border-bottom: 1px solid var(--line); }
+  #rtable td { max-width: 260px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-variant-numeric: tabular-nums; }
+  #rtable td.num { text-align: right; }
+  #rtable td.null { color: #a3acb8; }
+  #rtable tr.link { cursor: pointer; }
+  #rtable tr.link:hover td { background: #eef6fc; }
+
+  /* route */
+  .btn { border: 1px solid var(--line); background: #fff; border-radius: 6px; padding: 4px 10px; }
+  .btn:disabled { color: #a3acb8; cursor: default; }
+  .btn.primary { background: var(--ink); border-color: var(--ink); color: #fff; }
+  .btn.primary:disabled { background: #8b939e; border-color: #8b939e; color: #fff; }
+  .route-toggle { background: #fff; padding: 6px 8px; font: 600 12px/1.2 system-ui, sans-serif; color: var(--ink); cursor: pointer; }
+  .route-toggle.on { background: var(--ink); color: #fff; }
+  #routePanel { align-self: stretch; overflow: hidden; }
+  #routePanel:not([hidden]) + #results { display: none; }
+  #routePanel header { display: flex; align-items: center; gap: 10px; padding: 7px 8px 7px 12px; border-bottom: 1px solid var(--line); }
+  #rtitle { flex: 1; min-width: 0; font-weight: 600; }
+  #rtitle small { font-weight: 400; color: var(--muted); }
+  #rbody { max-height: 40vh; overflow: auto; padding: 9px 12px 11px; }
+  #ropts { display: flex; flex-wrap: wrap; gap: 6px 14px; align-items: center; font-size: 13px; }
+  #ropts select { font: inherit; padding: 2px 4px; }
+  #ropts label { display: inline-flex; align-items: center; gap: 5px; }
+  #stops { list-style: none; margin: 9px 0; padding: 0; }
+  #stops li { display: flex; align-items: center; gap: 8px; padding: 5px 0; border-top: 1px solid var(--line); }
+  #stops .badge, .stop-icon { background: var(--ink); color: #fff; border-radius: 50%; display: grid; place-items: center; font: 600 12px/1 system-ui, sans-serif; }
+  #stops .badge { flex: none; width: 22px; height: 22px; }
+  #stops .sname { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  #stops .leg { color: var(--muted); font-size: 12px; white-space: nowrap; font-variant-numeric: tabular-nums; }
+  #stops button { flex: none; width: 30px; height: 30px; padding: 0; }
+  #stops li.return .sname { color: var(--muted); }
+  #rempty, #rnote { margin: 9px 0; font-size: 13px; color: var(--muted); }
+  #rnote.warn { color: var(--bad); }
+  #ractions { display: flex; flex-wrap: wrap; gap: 6px; }
+  #directions { margin-top: 10px; font-size: 13px; }
+  #directions summary { cursor: pointer; font-weight: 600; }
+  #directions h5 { margin: 10px 0 3px; font-size: 13px; }
+  #directions ol { margin: 0; padding-left: 22px; }
+  #directions li span { color: var(--muted); white-space: nowrap; }
+  .stop-icon { width: 26px; height: 26px; border: 2px solid #fff; box-shadow: 0 1px 4px rgba(0, 0, 0, .45); }
+  .popup .actions { margin-top: 10px; }
+
+  #status { max-width: min(80vw, 460px); padding: 7px 11px; }
+  #status strong { display: block; font-size: 15px; }
+  #status small { color: var(--muted); font-variant-numeric: tabular-nums; }
+  #status.error { background: #fff1ee; }
+  #status.error small { color: var(--bad); }
+
+  .popup h3 { margin: 0; font-size: 16px; line-height: 1.25; }
+  .popup .layer { color: var(--muted); font-size: 12px; margin-top: 2px; }
+  .popup p { margin: 8px 0 0; white-space: pre-line; overflow-wrap: anywhere; }
+  .popup img { display: block; max-width: 100%; max-height: 180px; margin-top: 8px; border-radius: 4px; }
+  .popup table { margin-top: 8px; border-collapse: collapse; font-size: 13px; }
+  .popup th { text-align: left; font-weight: 600; color: var(--muted); padding: 2px 10px 2px 0; vertical-align: top; white-space: nowrap; }
+  .popup td { padding: 2px 0; overflow-wrap: anywhere; }
+  .leaflet-control-layers label { font-size: 14px; }
+  [hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<div id="map"></div>
+
+<div id="query">
+  <form id="qform">
+    <input id="q" class="card" type="search" aria-label="Search or SQL"
+           placeholder="Search, or SQL: layer = 'Cafes'"
+           autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" enterkeyhint="search">
+    <button id="fieldsBtn" class="card" type="button" aria-expanded="false" aria-controls="help">Fields</button>
+  </form>
+  <div id="help" class="card" hidden>
+    <h4>Fields in <code>places</code></h4>
+    <div id="chips"></div>
+    <h4>Try</h4>
+    <p id="engine"></p>
+    <div id="examples"></div>
+  </div>
+  <div id="qerror" class="card" role="alert" hidden></div>
+</div>
+
+<div id="dock">
+  <div id="routePanel" class="card" hidden>
+    <header><span id="rtitle">Route</span><button id="rhide" class="btn" type="button">Hide</button></header>
+    <div id="rbody">
+      <div id="ropts">
+        <label id="modeWrap">Travel <select id="mode"></select></label>
+        <label>Optimise for <select id="metric"><option value="duration">time</option><option value="distance">distance</option></select></label>
+        <label><input type="checkbox" id="roundTrip"> Return to start</label>
+        <label><input type="checkbox" id="fixedEnd"> Keep last stop last</label>
+      </div>
+      <ol id="stops"></ol>
+      <p id="rempty">Add stops from a place's popup, with “Route these” on a search result, or by long-pressing the map while this panel is open. The first stop is the start.</p>
+      <div id="ractions">
+        <button id="optimise" class="btn primary" type="button">Optimise order</button>
+        <button id="locate" class="btn" type="button">Start from my location</button>
+        <button id="rclear" class="btn" type="button">Clear</button>
+      </div>
+      <p id="rnote" hidden></p>
+      <details id="directions" hidden><summary>Directions</summary><div id="steps"></div></details>
+    </div>
+  </div>
+  <div id="results" class="card" hidden>
+    <header><span id="rsummary"></span><button id="routeThese" class="btn" type="button" hidden>Route these</button><button id="rclose" class="btn" type="button">Clear</button></header>
+    <div id="rscroll"><table id="rtable"></table></div>
+  </div>
+  <div id="status" class="card"><strong>Loading…</strong><small></small></div>
+</div>
+
+<script src="https://cdn.jsdelivr.net/npm/leaflet@1.9.4/dist/leaflet.js"></script>
+<script src="routing.js"></script>
+<script>
+"use strict";
+
+const params = new URLSearchParams(location.search);
+const DATA_URL = params.get("data") || "data/map.geojson";
+const REFRESH_SECONDS = Math.max(Number(params.get("refresh")) || 300, 1);
+// SQLite compiled to WebAssembly. To run without the CDN, put sql-wasm.js and
+// sql-wasm.wasm next to this file and set this to "./".
+const SQLJS_BASE = "https://cdn.jsdelivr.net/npm/sql.js@1.17.0/dist/";
+const MAX_ROWS_SHOWN = 500;
+
+// Used per layer when the data carries no colours (export with --styles to keep the map's own).
+const PALETTE = ["#0b6fb8", "#d9480f", "#2b8a3e", "#862e9c", "#c2255c", "#0c8599", "#b08900", "#5f4b3a"];
+const DRAW_KEYS = new Set(["marker-color", "stroke", "stroke-opacity", "stroke-width", "fill", "fill-opacity"]);
+// Properties shown elsewhere in the popup, or used only for drawing.
+const POPUP_HIDDEN = new Set(["layer", "name", "description", "style_id", "gx_media_links", ...DRAW_KEYS]);
+// Columns left out of the results list for searches and conditions (a full SELECT shows what it selects).
+const LIST_HIDDEN = new Set(["id", "description", "geometry_type", "latitude", "longitude", "style_id", "gx_media_links"]);
+const BASE_COLUMNS = ["id", "layer", "name", "description", "geometry_type", "latitude", "longitude"];
+
+const $ = id => document.getElementById(id);
+
+const map = L.map("map").setView([0, 0], 2);
+L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", {
+  maxZoom: 19,
+  attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors',
+}).addTo(map);
+const layerControl = L.control.layers(null, {}, { collapsed: window.innerWidth < 1100 }).addTo(map);
+for (const el of [$("query"), $("dock")]) {
+  L.DomEvent.disableClickPropagation(el);
+  L.DomEvent.disableScrollPropagation(el);
+}
+
+let groups = new Map();      // layer name -> L.GeoJSON
+const hidden = new Set();    // layer names switched off by the user; kept across refreshes
+let entries = new Map();     // place id -> { id, feature, layer (Leaflet), group (layer name) }
+let columns = [];            // column names of the places table
+let records = [];            // one array per place, aligned with `columns`
+let searchText = new Map();  // place id -> lower-cased text of every field
+let lastText = null;
+let summary = "";
+let dataChanged = "";
+let activeQuery = params.get("q") || "";
+let pendingQuery = null;     // SQL typed before the engine finished loading
+let resultOrder = [];        // place ids of the current result, in result order
+
+map.on("overlayremove", e => { const n = nameOf(e.layer); if (n !== undefined) hidden.add(n); });
+map.on("overlayadd", e => { const n = nameOf(e.layer); if (n !== undefined) hidden.delete(n); });
+
+function nameOf(group) {
+  for (const [name, g] of groups) if (g === group) return name;
+}
+
+function escapeHtml(s) {
+  return String(s).replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+}
+
+// Map data is untrusted: descriptions are reduced to text and everything is
+// inserted with textContent, never as HTML.
+function toText(value) {
+  const s = String(value ?? "");
+  if (!s.includes("<") && !s.includes("&")) return s;
+  const doc = new DOMParser().parseFromString(s.replace(/<br\s*\/?>/gi, "\n"), "text/html");
+  return doc.body.textContent.replace(/\n{3,}/g, "\n\n").trim();
+}
+
+function add(parent, tag, text) {
+  const el = document.createElement(tag);
+  if (text !== undefined) el.textContent = text;
+  parent.appendChild(el);
+  return el;
+}
+
+// ---------------------------------------------------------------- drawing
+
+function styleFor(feature, color) {
+  const p = feature.properties || {};
+  const type = feature.geometry && feature.geometry.type;
+  if (type === "Point" || type === "MultiPoint") {
+    return { radius: 7, color: "#fff", weight: 2, opacity: 1, fillColor: p["marker-color"] || color, fillOpacity: 1 };
+  }
+  return {
+    color: p.stroke || color, weight: Number(p["stroke-width"]) || 3, opacity: p["stroke-opacity"] ?? 1,
+    fillColor: p.fill || p.stroke || color, fillOpacity: p["fill-opacity"] ?? 0.25,
+  };
+}
+
+function popup(feature) {
+  const p = feature.properties || {};
+  const root = document.createElement("div");
+  root.className = "popup";
+  add(root, "h3", toText(p.name) || "(unnamed)");
+  if (p.layer) add(root, "div", p.layer).className = "layer";
+
+  const image = String(p.gx_media_links || "").split(/\s+/).find(u => /^https:\/\//.test(u));
+  if (image) {
+    const img = add(root, "img");
+    img.alt = "";
+    img.loading = "lazy";
+    img.referrerPolicy = "no-referrer";
+    img.onerror = () => img.remove();
+    img.src = image;
+  }
+
+  const description = toText(p.description);
+  if (description) add(root, "p", description);
+
+  const rows = Object.entries(p).filter(([k, v]) => !POPUP_HIDDEN.has(k) && v !== "" && v != null);
+  if (rows.length) {
+    const table = add(root, "table");
+    for (const [key, value] of rows) {
+      const tr = add(table, "tr");
+      add(tr, "th", key);
+      add(tr, "td", toText(value));
+    }
+  }
+
+  const [lat, lng] = centre(feature.geometry);
+  const at = stopIndex(lat, lng);
+  const button = add(add(root, "div"), "button", at >= 0 ? `Remove from route (stop ${at + 1})` : "Add to route");
+  button.parentNode.className = "actions";
+  button.className = "btn";
+  button.type = "button";
+  button.onclick = () => {
+    if (at >= 0) removeStop(at);
+    else addStop({ name: toText(p.name) || "(unnamed)", lat, lng });
+    map.closePopup();
+  };
+  return root;
+}
+
+function render(doc) {
+  const first = groups.size === 0;
+  for (const group of groups.values()) {
+    layerControl.removeLayer(group);   // before map.removeLayer, so it isn't recorded as a user toggle
+    map.removeLayer(group);
+  }
+  groups = new Map();
+  entries = new Map();
+
+  const features = (doc.features || []).filter(f => f && f.geometry);
+  const idOf = new Map(features.map((f, i) => [f, i + 1]));
+  const names = [...new Set(features.map(f => (f.properties || {}).layer || ""))];
+  names.forEach((name, i) => {
+    const color = PALETTE[i % PALETTE.length];
+    const members = features.filter(f => ((f.properties || {}).layer || "") === name);
+    const group = L.geoJSON(members, {
+      style: f => styleFor(f, color),
+      pointToLayer: (f, latlng) => L.circleMarker(latlng, styleFor(f, color)),
+      onEachFeature: (f, layer) => {
+        layer.bindPopup(() => popup(f), { maxWidth: 320, autoPanPaddingTopLeft: [10, 64] });
+        entries.set(idOf.get(f), { id: idOf.get(f), feature: f, layer, group: name });
+      },
+    });
+    groups.set(name, group);
+    layerControl.addOverlay(group, `${escapeHtml(name || "Other")} (${members.length})`);
+    if (!hidden.has(name)) group.addTo(map);
+  });
+
+  if (first && features.length) fitTo([...entries.values()]);
+
+  const title = doc.name || "Map";
+  document.title = title;
+  summary = `${features.length} place${features.length === 1 ? "" : "s"} in ${names.length} layer${names.length === 1 ? "" : "s"}`;
+  return title;
+}
+
+function fitBounds(bounds) {
+  if (!bounds.isValid()) return;
+  map.fitBounds(bounds, { paddingTopLeft: [30, 70], paddingBottomRight: [30, $("dock").offsetHeight + 40], maxZoom: 16 });
+}
+
+function fitTo(list) {
+  fitBounds(L.featureGroup(list.map(e => e.layer)).getBounds());
+}
+
+// ---------------------------------------------------------------- places table
+
+function* positions(geom) {
+  if (geom.type === "GeometryCollection") {
+    for (const g of geom.geometries) yield* positions(g);
+    return;
+  }
+  const stack = [geom.coordinates];
+  while (stack.length) {
+    const node = stack.pop();
+    if (typeof node[0] === "number") yield node;
+    else stack.push(...node);
+  }
+}
+
+// [lat, lng]: the point itself, or the bounding-box centre of anything else.
+function centre(geom) {
+  let w = Infinity, s = Infinity, e = -Infinity, n = -Infinity;
+  for (const [lng, lat] of positions(geom)) {
+    w = Math.min(w, lng); e = Math.max(e, lng); s = Math.min(s, lat); n = Math.max(n, lat);
+  }
+  return Number.isFinite(w) ? [+((s + n) / 2).toFixed(6), +((w + e) / 2).toFixed(6)] : [null, null];
+}
+
+// Blank becomes NULL. Plain numbers become numbers so `Rating >= 4` compares
+// numerically; anything with a leading zero (phone numbers, postcodes) stays text.
+function sqlValue(v) {
+  if (v == null) return null;
+  if (typeof v === "number") return Number.isFinite(v) ? v : null;
+  if (typeof v === "boolean") return v ? 1 : 0;
+  if (typeof v === "object") return JSON.stringify(v);
+  const s = String(v).trim();
+  if (s === "") return null;
+  return /^-?(0|[1-9]\d{0,14})(\.\d+)?$/.test(s) ? Number(s) : s;
+}
+
+function buildRecords() {
+  const used = new Set(BASE_COLUMNS);        // SQLite column names are case-insensitive
+  const columnFor = new Map();
+  for (const { feature } of entries.values()) {
+    for (const key of Object.keys(feature.properties || {})) {
+      if (key === "layer" || key === "name" || key === "description" || DRAW_KEYS.has(key) || columnFor.has(key)) continue;
+      let column = key;
+      while (used.has(column.toLowerCase())) column = `data_${column}`;
+      used.add(column.toLowerCase());
+      columnFor.set(key, column);
+    }
+  }
+  columns = [...BASE_COLUMNS, ...columnFor.values()];
+  records = [];
+  searchText = new Map();
+  for (const { id, feature } of entries.values()) {
+    const p = feature.properties || {};
+    const [lat, lng] = centre(feature.geometry);
+    const row = [id, p.layer || null, toText(p.name) || null, toText(p.description) || null, feature.geometry.type, lat, lng,
+                 ...[...columnFor.keys()].map(key => sqlValue(p[key]))];
+    records.push(row);
+    searchText.set(id, row.filter((v, i) => v != null && i !== 0 && i !== 5 && i !== 6).join("\n").toLowerCase());
+  }
+}
+
+const quoteIdent = name => `"${name.replace(/"/g, '""')}"`;
+const identFor = name => /^[A-Za-z_][A-Za-z0-9_]*$/.test(name) ? name : quoteIdent(name);
+
+let SQL = null;               // sql.js module once loaded
+let sqlState = "loading";     // loading | ready | failed
+let db = null;
+
+function buildDb() {
+  if (!SQL) return;
+  if (db) db.close();
+  db = new SQL.Database();
+  db.run(`CREATE TABLE places (${columns.map((c, i) => quoteIdent(c) + (i === 0 ? " INTEGER PRIMARY KEY" : "")).join(", ")})`);
+  db.run("BEGIN");
+  const insert = db.prepare(`INSERT INTO places VALUES (${columns.map(() => "?").join(", ")})`);
+  for (const row of records) insert.run(row);
+  insert.free();
+  db.run("COMMIT");
+  db.run("PRAGMA query_only = ON");   // the box can read, never modify
+}
+
+function sqlQuery(sql) {
+  const stmt = db.prepare(sql);
+  try {
+    const rows = [];
+    while (stmt.step()) rows.push(stmt.get());
+    return { cols: stmt.getColumnNames(), rows };
+  } finally {
+    stmt.free();
+  }
+}
+
+new Promise(resolve => {
+  const script = document.createElement("script");
+  script.src = SQLJS_BASE + "sql-wasm.js";
+  script.onload = () => initSqlJs({ locateFile: file => SQLJS_BASE + file }).then(resolve, () => resolve(null));
+  script.onerror = () => resolve(null);
+  document.head.appendChild(script);
+}).then(module => {
+  SQL = module;
+  sqlState = module ? "ready" : "failed";
+  buildDb();
+  updateHelp();
+  const waiting = pendingQuery || activeQuery;
+  if (waiting && lastText !== null) runQuery(waiting, { fit: pendingQuery !== null });
+});
+
+// ---------------------------------------------------------------- querying
+
+const isPlainWords = text => /^[\p{L}\p{N}\s.\-]+$/u.test(text) && !/^(select|with)\b/i.test(text);
+
+function runQuery(raw, { fit = true } = {}) {
+  // Phones "correct" straight quotes into curly ones, which SQL rejects.
+  const text = raw.replace(/[\u2018\u2019]/g, "'").replace(/[\u201C\u201D]/g, '"').trim()
+    .replace(/;+$/, "").replace(/^where\s+/i, "").trim();
+  if ($("q").value.trim() !== text) $("q").value = text;
+  $("qerror").hidden = true;
+  pendingQuery = null;
+
+  if (!text) {
+    rememberQuery("");
+    resultOrder = [];
+    applyFilter(null);
+    $("results").hidden = true;
+    return;
+  }
+
+  let mode, cols, rows;
+  try {
+    if (isPlainWords(text)) {
+      mode = "search";
+      const words = text.toLowerCase().split(/\s+/);
+      cols = columns;
+      rows = records.filter(row => words.every(w => searchText.get(row[0]).includes(w)));
+    } else {
+      if (sqlState === "loading") {
+        pendingQuery = text;            // run it as soon as the engine arrives
+        showError("Loading the SQL engine…");
+        return;
+      }
+      if (!db) throw new Error("The SQL engine could not be loaded, so only plain-word search works right now.");
+      mode = /^(select|with)\b/i.test(text) ? "sql" : "filter";
+      ({ cols, rows } = sqlQuery(mode === "sql" ? text : `SELECT * FROM places WHERE ${text}`));
+    }
+  } catch (err) {
+    showError(err.message);
+    return;
+  }
+
+  rememberQuery(text);
+  const idIndex = cols.findIndex(c => c.toLowerCase() === "id");
+  const ids = idIndex < 0 ? null : new Set(rows.map(r => r[idIndex]).filter(id => entries.has(id)));
+  resultOrder = ids ? [...ids] : [];    // in result order, so ORDER BY carries into "Route these"
+  applyFilter(ids);
+  showResults(mode, cols, rows, idIndex, ids);
+  if (fit && ids && ids.size) fitTo([...ids].map(id => entries.get(id)));
+}
+
+// A query is remembered (for refreshes and the page URL) only once it has run.
+function rememberQuery(text) {
+  activeQuery = text;
+  const url = new URL(location.href);
+  if (text) url.searchParams.set("q", text); else url.searchParams.delete("q");
+  history.replaceState(null, "", url);
+}
+
+function showError(message) {
+  $("qerror").textContent = message;
+  $("qerror").hidden = false;
+}
+
+// Show only the places whose id is in `ids` (null = everything).
+function applyFilter(ids) {
+  for (const entry of entries.values()) {
+    const group = groups.get(entry.group);
+    const wanted = !ids || ids.has(entry.id);
+    if (wanted && !group.hasLayer(entry.layer)) group.addLayer(entry.layer);
+    else if (!wanted && group.hasLayer(entry.layer)) group.removeLayer(entry.layer);
+  }
+}
+
+function showResults(mode, cols, rows, idIndex, ids) {
+  // Searches and conditions list the useful columns; a full SELECT lists exactly what it returned.
+  let shown = cols.map((_, i) => i);
+  if (mode !== "sql") {
+    shown = shown.filter(i => !LIST_HIDDEN.has(cols[i]) && rows.some(r => r[i] != null));
+  }
+
+  const total = entries.size;
+  const head = $("rsummary");
+  head.textContent = "";
+  if (ids) {
+    add(head, "span", `${ids.size} of ${total} place${total === 1 ? "" : "s"}`);
+  } else {
+    add(head, "span", `${rows.length} row${rows.length === 1 ? "" : "s"}`);
+    add(head, "small", " · map not filtered (select id to filter it)");
+  }
+  if (rows.length > MAX_ROWS_SHOWN) add(head, "small", ` · first ${MAX_ROWS_SHOWN} listed`);
+  $("routeThese").hidden = !(ids && ids.size >= 1 && ids.size <= MAX_STOPS);
+
+  const table = $("rtable");
+  table.textContent = "";
+  if (rows.length && shown.length) {
+    const headRow = add(add(table, "thead"), "tr");
+    for (const i of shown) add(headRow, "th", cols[i]);
+    const body = add(table, "tbody");
+    for (const row of rows.slice(0, MAX_ROWS_SHOWN)) {
+      const tr = add(body, "tr");
+      const entry = idIndex >= 0 ? entries.get(row[idIndex]) : null;
+      if (entry) {
+        tr.className = "link";
+        tr.tabIndex = 0;
+        tr.onclick = () => focusPlace(entry);
+        tr.onkeydown = e => { if (e.key === "Enter") focusPlace(entry); };
+      }
+      for (const i of shown) {
+        const value = row[i];
+        const text = value == null ? "" : value instanceof Uint8Array ? "(binary)" : String(value);
+        const td = add(tr, "td", value == null ? "–" : text);
+        td.title = text;
+        if (value == null) td.className = "null";
+        else if (typeof value === "number") td.className = "num";
+      }
+    }
+  }
+  $("rscroll").hidden = !(rows.length && shown.length);
+  $("results").hidden = false;
+}
+
+function focusPlace(entry) {
+  const group = groups.get(entry.group);
+  if (!map.hasLayer(group)) group.addTo(map);    // its layer was switched off; turn it back on
+  const [lat, lng] = centre(entry.feature.geometry);
+  if (entry.layer.getBounds && entry.layer.getBounds().isValid() && !entry.layer.getLatLng) {
+    fitTo([entry]);
+  } else {
+    map.setView([lat, lng], Math.max(map.getZoom(), 15));
+  }
+  entry.layer.openPopup([lat, lng]);
+}
+
+// ---------------------------------------------------------------- routing
+
+const MAX_STOPS = 25;
+// OSRM servers by travel mode. The defaults are the public FOSSGIS servers
+// (fair use only). ?router=URL uses one server for everything; ?router=none
+// sends nothing anywhere and draws straight lines.
+const routerParam = params.get("router");
+const ROUTERS = routerParam === "none" ? {}
+  : routerParam ? { custom: { label: "Route", url: routerParam } }
+  : {
+      car: { label: "Drive", url: "https://routing.openstreetmap.de/routed-car" },
+      bike: { label: "Cycle", url: "https://routing.openstreetmap.de/routed-bike" },
+      foot: { label: "Walk", url: "https://routing.openstreetmap.de/routed-foot" },
+    };
+
+// Stops are stored by coordinate, not place id, so they survive data refreshes.
+const route = { stops: [], mode: Object.keys(ROUTERS)[0] || "", metric: "duration", roundTrip: false, fixedEnd: false };
+try {
+  const saved = JSON.parse(localStorage.getItem("mymaps-route") || "{}");
+  if (Array.isArray(saved.stops)) {
+    route.stops = saved.stops.filter(s => s && Number.isFinite(s.lat) && Number.isFinite(s.lng)).slice(0, MAX_STOPS)
+      .map(s => ({ name: String(s.name || "Stop"), lat: s.lat, lng: s.lng }));
+  }
+  if (ROUTERS[saved.mode]) route.mode = saved.mode;
+  if (saved.metric === "distance") route.metric = "distance";
+  route.roundTrip = Boolean(saved.roundTrip);
+  route.fixedEnd = Boolean(saved.fixedEnd);
+} catch (err) { /* storage unavailable or corrupt: start empty */ }
+
+let routeResult = null;      // last drawn route (Routing.parseRoute shape)
+let routeSeq = 0;            // guards against out-of-order responses
+let routeNote = null;        // { text, warn } about the last action, shown under the buttons
+let routeProblem = "";       // why the drawn route is only an estimate, if it is
+let routeTimer = null;
+let routeBtn = null;
+
+map.createPane("route");
+map.getPane("route").style.zIndex = 450;            // above the map's shapes, below markers and popups
+map.getPane("route").style.pointerEvents = "none";
+const routeCasing = L.polyline([], { pane: "route", color: "#fff", weight: 8, opacity: 0.9, interactive: false }).addTo(map);
+const routeLine = L.polyline([], { pane: "route", color: "#1c2430", weight: 4, opacity: 0.95, interactive: false }).addTo(map);
+const stopMarkers = L.layerGroup().addTo(map);
+
+map.addControl(new (L.Control.extend({
+  options: { position: "topleft" },
+  onAdd() {
+    routeBtn = L.DomUtil.create("button", "leaflet-bar route-toggle");
+    routeBtn.type = "button";
+    routeBtn.onclick = () => toggleRoute($("routePanel").hidden);
+    L.DomEvent.disableClickPropagation(routeBtn);
+    return routeBtn;
+  },
+}))());
+
+const stopIndex = (lat, lng) => route.stops.findIndex(s => Math.abs(s.lat - lat) < 1e-6 && Math.abs(s.lng - lng) < 1e-6);
+
+function toggleRoute(open) {
+  $("routePanel").hidden = !open;
+  routeBtn.classList.toggle("on", open);
+}
+
+function setNote(text, warn = false) {
+  routeNote = text ? { text, warn } : null;
+}
+
+function addStop(stop, { first = false, quiet = false } = {}) {
+  if (stopIndex(stop.lat, stop.lng) >= 0) return false;
+  if (route.stops.length >= MAX_STOPS) {
+    setNote(`A route can have at most ${MAX_STOPS} stops.`, true);
+    if (!quiet) routeChanged();
+    return false;
+  }
+  if (first) route.stops.unshift(stop); else route.stops.push(stop);
+  if (!quiet) { setNote(null); routeChanged(); }
+  return true;
+}
+
+function removeStop(i) {
+  route.stops.splice(i, 1);
+  setNote(null);
+  routeChanged();
+}
+
+function moveStop(i, delta) {
+  const j = i + delta;
+  if (j < 0 || j >= route.stops.length) return;
+  [route.stops[i], route.stops[j]] = [route.stops[j], route.stops[i]];
+  setNote(null);
+  routeChanged();
+}
+
+// Call after any change to the stops or options: save, redraw, re-route.
+function routeChanged({ fit = false } = {}) {
+  try { localStorage.setItem("mymaps-route", JSON.stringify(route)); } catch (err) { /* not saved; fine */ }
+  routeResult = null;
+  renderRoute();
+  clearTimeout(routeTimer);
+  routeTimer = setTimeout(() => computeRoute(fit), 250);
+}
+
+function routePoints() {
+  return route.roundTrip && route.stops.length > 1 ? [...route.stops, route.stops[0]] : route.stops;
+}
+
+async function fetchJson(url) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 15000);
+  try {
+    const res = await fetch(url, { signal: controller.signal });
+    const json = await res.json().catch(() => null);
+    if (!json) throw new Error(`HTTP ${res.status}`);
+    return json;                       // OSRM reports its own errors in the body, even on HTTP 400
+  } catch (err) {
+    throw new Error(err.name === "AbortError" ? "the routing server timed out" : err.message || "request failed");
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function computeRoute(fit = false) {
+  const seq = ++routeSeq;
+  const points = routePoints();
+  let result = null;
+  let problem = "";
+  if (points.length >= 2) {
+    const router = ROUTERS[route.mode];
+    if (router) {
+      try {
+        result = Routing.parseRoute(await fetchJson(Routing.routeUrl(router.url, points)));
+      } catch (err) {
+        problem = `No directions (${err.message}), so stops are joined by straight lines.`;
+      }
+    }
+    if (!result) result = { ...Routing.straightLineRoute(points), estimate: true };
+  }
+  if (seq !== routeSeq) return;        // the stops changed while we were waiting
+  routeResult = result;
+  routeProblem = problem;
+  renderRoute();
+  if (fit && route.stops.length) fitBounds(L.latLngBounds(route.stops.map(s => [s.lat, s.lng])));
+}
+
+async function optimise() {
+  const n = route.stops.length;
+  const button = $("optimise");
+  button.disabled = true;
+  button.textContent = "Optimising…";
+  const options = { roundTrip: route.roundTrip, fixedEnd: route.fixedEnd };
+  let matrix = null, format = Routing.formatDistance, basis = "straight-line distance";
+  const router = ROUTERS[route.mode];
+  if (router) {
+    try {
+      const table = Routing.parseTable(await fetchJson(Routing.tableUrl(router.url, route.stops)), n);
+      if (route.metric === "distance" && table.distances) {
+        matrix = table.distances; basis = "distance";
+      } else {
+        matrix = table.durations; basis = "travel time"; format = Routing.formatDuration;
+      }
+    } catch (err) {
+      basis = "straight-line distance, as the routing server gave no travel times";
+    }
+  }
+  if (!matrix) matrix = Routing.haversineMatrix(route.stops);
+  if (route.stops.length !== n) return;            // stops were edited meanwhile; the click is stale
+
+  const order = Routing.solveOrder(matrix, options);
+  const before = Routing.pathCost(matrix, order.map((_, i) => i), route.roundTrip);
+  const after = Routing.pathCost(matrix, order, route.roundTrip);
+  const unchanged = order.every((v, i) => v === i);
+  route.stops = order.map(i => route.stops[i]);
+  const approx = n > Routing.EXACT_LIMIT ? " (a close approximation for this many stops)" : "";
+  setNote(unchanged ? `Already in the best order by ${basis}${approx}.`
+    : `Reordered by ${basis}${approx}: ${format(before)} before, ${format(after)} now.`);
+  routeChanged({ fit: true });
+}
+
+function renderRoute() {
+  const n = route.stops.length;
+  routeBtn.textContent = n ? `Route · ${n}` : "Route";
+
+  // map
+  stopMarkers.clearLayers();
+  route.stops.forEach((stop, i) => {
+    L.marker([stop.lat, stop.lng], {
+      icon: L.divIcon({ className: "", html: `<div class="stop-icon">${i + 1}</div>`, iconSize: [30, 30], iconAnchor: [15, 15] }),
+      keyboard: false, zIndexOffset: 1000,
+    }).bindTooltip(() => document.createTextNode(`${i + 1}. ${stop.name}`)).on("click", () => toggleRoute(true)).addTo(stopMarkers);
+  });
+  const line = routeResult ? routeResult.line : [];
+  routeCasing.setLatLngs(line);
+  routeLine.setLatLngs(line);
+  routeLine.setStyle({ dashArray: routeResult && routeResult.estimate ? "2 10" : null });
+
+  // header
+  const title = $("rtitle");
+  title.textContent = "Route";
+  if (routeResult) {
+    const parts = [Routing.formatDistance(routeResult.distance), Routing.formatDuration(routeResult.duration)].filter(Boolean);
+    add(title, "small", ` · ${parts.join(" · ")}${routeResult.estimate ? " in straight lines" : ""}`);
+  } else if (n >= 2) {
+    add(title, "small", " · finding the way…");
+  }
+
+  // options
+  const mode = $("mode");
+  if (!mode.options.length) {
+    for (const [key, r] of Object.entries(ROUTERS)) mode.add(new Option(r.label.toLowerCase() === "route" ? "by road" : r.label, key));
+    $("modeWrap").hidden = mode.options.length < 2;
+  }
+  mode.value = route.mode;
+  $("metric").value = route.metric;
+  $("roundTrip").checked = route.roundTrip;
+  $("fixedEnd").checked = route.fixedEnd && !route.roundTrip;
+  $("fixedEnd").disabled = route.roundTrip;
+
+  // stops
+  const list = $("stops");
+  list.textContent = "";
+  const legs = routeResult ? routeResult.legs : [];
+  const legText = leg => leg ? [Routing.formatDistance(leg.distance), Routing.formatDuration(leg.duration)].filter(Boolean).join(" · ") : "";
+  route.stops.forEach((stop, i) => {
+    const li = add(list, "li");
+    add(li, "span", String(i + 1)).className = "badge";
+    const name = add(li, "span", stop.name);
+    name.className = "sname";
+    name.title = stop.name;
+    if (i > 0) add(li, "span", legText(legs[i - 1])).className = "leg";
+    const buttons = [["↑", "Move up", () => moveStop(i, -1), i === 0], ["↓", "Move down", () => moveStop(i, 1), i === n - 1],
+                     ["×", "Remove", () => removeStop(i), false]];
+    for (const [label, hint, action, disabled] of buttons) {
+      const b = add(li, "button", label);
+      b.type = "button"; b.className = "btn"; b.title = hint; b.setAttribute("aria-label", `${hint}: ${stop.name}`);
+      b.disabled = disabled; b.onclick = action;
+    }
+  });
+  if (route.roundTrip && n > 1) {
+    const li = add(list, "li");
+    li.className = "return";
+    add(li, "span", "↩").className = "badge";
+    add(li, "span", `Back to ${route.stops[0].name}`).className = "sname";
+    add(li, "span", legText(legs[n - 1])).className = "leg";
+  }
+  $("rempty").hidden = n > 0;
+
+  // buttons and note
+  const movable = n - 1 - (route.fixedEnd && !route.roundTrip ? 1 : 0);
+  $("optimise").disabled = movable < 2;
+  $("optimise").textContent = "Optimise order";
+  $("optimise").title = movable < 2 ? "Needs at least two stops that are free to move" : "";
+  $("rclear").disabled = n === 0;
+  const problem = n >= 2 ? routeProblem : "";
+  $("rnote").hidden = !routeNote && !problem;
+  $("rnote").textContent = [routeNote && routeNote.text, problem].filter(Boolean).join(" ");
+  $("rnote").className = (routeNote && routeNote.warn) || problem ? "warn" : "";
+
+  // turn-by-turn
+  const steps = $("steps");
+  steps.textContent = "";
+  const hasSteps = legs.some(leg => leg.steps.length);
+  $("directions").hidden = !hasSteps;
+  if (hasSteps) {
+    const points = routePoints();
+    legs.forEach((leg, i) => {
+      add(steps, "h5", `${i + 1}. ${points[i].name} to ${points[i + 1].name} (${legText(leg)})`);
+      const ol = add(steps, "ol");
+      for (const step of leg.steps) {
+        const li = add(ol, "li", step.text);
+        if (step.distance >= 10) add(li, "span", ` · ${Routing.formatDistance(step.distance)}`);
+      }
+    });
+  }
+}
+
+$("rhide").addEventListener("click", () => toggleRoute(false));
+$("optimise").addEventListener("click", optimise);
+$("rclear").addEventListener("click", () => { route.stops = []; setNote(null); routeChanged(); });
+$("mode").addEventListener("change", e => { route.mode = e.target.value; setNote(null); routeChanged(); });
+$("metric").addEventListener("change", e => { route.metric = e.target.value; routeChanged(); });
+$("roundTrip").addEventListener("change", e => { route.roundTrip = e.target.checked; setNote(null); routeChanged(); });
+$("fixedEnd").addEventListener("change", e => { route.fixedEnd = e.target.checked; setNote(null); routeChanged(); });
+$("locate").addEventListener("click", () => {
+  if (!navigator.geolocation) { setNote("This browser can't share its location.", true); renderRoute(); return; }
+  navigator.geolocation.getCurrentPosition(
+    pos => addStop({ name: "My location", lat: pos.coords.latitude, lng: pos.coords.longitude }, { first: true }),
+    () => { setNote("Couldn't get your location. Browsers only share it on https pages or on localhost.", true); renderRoute(); },
+    { enableHighAccuracy: true, timeout: 10000 });
+});
+$("routeThese").addEventListener("click", () => {
+  let added = 0;
+  for (const id of resultOrder) {
+    const entry = entries.get(id);
+    if (!entry) continue;
+    const [lat, lng] = centre(entry.feature.geometry);
+    if (addStop({ name: toText((entry.feature.properties || {}).name) || "(unnamed)", lat, lng }, { quiet: true })) added++;
+  }
+  setNote(added ? null : "Those places are already on the route (or it is full).", !added);
+  toggleRoute(true);
+  routeChanged({ fit: true });
+});
+// Long-press or right-click drops a stop, but only while the panel is open so it can't happen by accident.
+map.on("contextmenu", e => {
+  if ($("routePanel").hidden) return;
+  addStop({ name: `Pin ${e.latlng.lat.toFixed(4)}, ${e.latlng.lng.toFixed(4)}`, lat: e.latlng.lat, lng: e.latlng.lng });
+});
+renderRoute();
+if (route.stops.length >= 2) computeRoute();
+
+// ---------------------------------------------------------------- query bar
+
+function insertAtCursor(text) {
+  const input = $("q");
+  const start = input.selectionStart ?? input.value.length;
+  const end = input.selectionEnd ?? input.value.length;
+  input.setRangeText(text, start, end, "end");
+  input.focus();
+}
+
+function updateHelp() {
+  const chips = $("chips");
+  chips.textContent = "";
+  for (const column of columns) {
+    add(chips, "button", column).onclick = () => insertAtCursor(identFor(column));
+  }
+  for (const b of chips.children) b.type = "button";
+
+  $("engine").textContent = {
+    loading: "Loading the SQL engine…",
+    ready: "Plain words search every field. Anything else is SQLite SQL on the places table.",
+    failed: "The SQL engine could not be loaded; plain-word search still works.",
+  }[sqlState];
+
+  const firstLayer = [...groups.keys()].find(Boolean);
+  const samples = [
+    firstLayer ? `layer = '${firstLayer.replace(/'/g, "''")}' ORDER BY name` : "name LIKE '%a%' ORDER BY name",
+    "description IS NOT NULL AND geometry_type = 'Point'",
+    "SELECT layer, count(*) AS places FROM places GROUP BY layer",
+  ];
+  const examples = $("examples");
+  examples.textContent = "";
+  for (const sample of samples) {
+    const b = add(examples, "button", sample);
+    b.type = "button";
+    b.onclick = () => { $("q").value = sample; toggleHelp(false); runQuery(sample); };
+  }
+}
+
+function toggleHelp(open) {
+  $("help").hidden = !open;
+  $("fieldsBtn").setAttribute("aria-expanded", String(open));
+}
+
+$("qform").addEventListener("submit", e => { e.preventDefault(); toggleHelp(false); runQuery($("q").value); $("q").blur(); });
+$("q").addEventListener("input", () => { if ($("q").value === "" && activeQuery) runQuery(""); });
+$("fieldsBtn").addEventListener("click", () => toggleHelp($("help").hidden));
+$("rclose").addEventListener("click", () => { $("q").value = ""; runQuery(""); });
+$("q").value = activeQuery;
+
+// ---------------------------------------------------------------- loading
+
+function setStatus(title, detail, isError = false) {
+  if (title) $("status").querySelector("strong").textContent = title;
+  $("status").querySelector("small").textContent = detail;
+  $("status").classList.toggle("error", isError);
+}
+
+function clock(date) {
+  return date.toLocaleString([], { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
+}
+
+async function load() {
+  try {
+    const res = await fetch(DATA_URL, { cache: "no-cache" });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const text = await res.text();
+    let title = null;
+    if (text !== lastText) {
+      const firstLoad = lastText === null;
+      title = render(JSON.parse(text));
+      lastText = text;
+      buildRecords();
+      buildDb();
+      updateHelp();
+      if (activeQuery) runQuery(activeQuery, { fit: firstLoad });   // keep the current filter across refreshes
+      const modified = res.headers.get("Last-Modified");
+      dataChanged = modified ? ` · data from ${clock(new Date(modified))}` : "";
+    }
+    setStatus(title, `${summary}${dataChanged} · checked ${clock(new Date())}`);
+  } catch (err) {
+    const hint = location.protocol === "file:"
+      ? "Open this page through a web server, not as a file (see the comment at the top of viewer.html)."
+      : `Couldn't load ${DATA_URL} (${err.message}).`;
+    setStatus(lastText === null ? "No data" : null, lastText === null ? hint : `${hint} Showing the last good copy.`, true);
+  }
+}
+
+load();
+setInterval(load, REFRESH_SECONDS * 1000);
+document.addEventListener("visibilitychange", () => { if (!document.hidden) load(); });
+</script>
+</body>
+</html>

@@ -1,0 +1,21 @@
+name: Tests
+
+on:
+  push:
+    paths-ignore:
+      - "data/**"
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v6
+      - name: Exporter tests
+        run: python3 -m unittest discover -s tests -v
+      - name: Routing tests
+        run: node --test "tests/*.test.js"
