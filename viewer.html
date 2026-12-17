@@ -15,8 +15,9 @@
       ?data=a.geojson,b.geojson    data files to show together (default: the
                                    maps listed in data/sources.json if that
                                    exists, otherwise data/map.geojson)
-      ?overlay=path.geojson        your own places (default data/overlay.geojson;
-                                   "none" to ignore it)
+      ?overlay=a.geojson,b.geojson your own places (default data/overlay.geojson,
+                                   or the "overlays" list in data/sources.json;
+                                   "none" to ignore them)
       ?refresh=300                 seconds between checks for new data
       ?q=...                       search or SQL to apply on load
       ?router=URL                  OSRM server to use for every travel mode
@@ -26,7 +27,7 @@
   Hosting options: define window.MYMAPS_CONFIG in a script before this page's
   own script to change the defaults without editing it. All keys are optional:
       data      path of the GeoJSON file, or an array of paths
-      overlay   path of your own places file, or false
+      overlay   path of your own places file, an array of paths, or false
       router    as ?router= above
       mode      travel mode selected at first: "car", "bike" or "foot"
       sqljs     folder holding sql-wasm.js, sql-wasm.wasm and sql-asm.js,
@@ -45,10 +46,13 @@
   data on every refresh. A full query filters the map when it returns `id`.
 
   Several maps and your own places: every place carries a `source`, the name
-  of the map it came from, or "overlay" for places you added. The overlay is a
-  separate file that no pull ever writes, so it survives every refresh of the
-  map data. "My places" adds to it: new places are kept in this browser until
-  you download the overlay file and save it as data/overlay.geojson.
+  of the map it came from, and `mine`, 1 for places you added. Your places live
+  in an overlay file that no pull ever writes, so they survive every refresh of
+  the map data. They are grouped into personal maps, as many as you like: each
+  place names its personal map in an "overlay" property (or takes the "name" of
+  the file it is in). "My places" adds to them and switches whole maps on and
+  off: new places are kept in this browser until you download the overlay file
+  and save it as data/overlay.geojson.
 
   Routing (the Route button): add stops from a place's popup, from a search
   result ("Route these"), or by long-pressing the map while the panel is open.
@@ -151,6 +155,12 @@
   #pbody p { margin: 0 0 9px; color: var(--muted); }
   #pnote.warn { color: var(--bad); }
   #pactions, #pform .row { display: flex; flex-wrap: wrap; gap: 6px; }
+  #pmaps { list-style: none; margin: 0 0 9px; padding: 0; }
+  #pmaps li { display: flex; align-items: center; gap: 8px; padding: 3px 0; font-size: 14px; }
+  #pmaps label { flex: 1; min-width: 0; display: flex; align-items: center; gap: 7px; }
+  #pmaps .sname { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  #pmaps .leg { color: var(--muted); font-size: 12px; white-space: nowrap; }
+  #pwhich { font: inherit; max-width: 100%; padding: 3px 4px; }
   #pitems { list-style: none; margin: 9px 0 0; padding: 0; }
   #pitems li { display: flex; align-items: center; gap: 8px; padding: 5px 0; border-top: 1px solid var(--line); }
   #pitems .sname { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 14px; }
@@ -243,11 +253,13 @@
     <header><span id="ptitle">My places</span><button id="phide" class="btn" type="button">Hide</button></header>
     <div id="pbody">
       <div id="plist">
-        <p>Your own places sit on top of the map and stay when its data refreshes. Long-press the map to add one, or use the button.</p>
+        <ul id="pmaps" aria-label="Maps shown"></ul>
+        <p>Your own places sit on top of the public maps and stay when their data refreshes. Long-press the map to add one, or use the button.</p>
         <div id="pactions">
           <button id="padd" class="btn primary" type="button">Add a place</button>
-          <button id="pdownload" class="btn" type="button">Download overlay file</button>
-          <button id="pcopy" class="btn" type="button">Copy overlay</button>
+          <select id="pwhich" aria-label="What to export"></select>
+          <button id="pdownload" class="btn" type="button">Download</button>
+          <button id="pcopy" class="btn" type="button">Copy</button>
         </div>
         <p id="pnote" hidden></p>
         <textarea id="pexport" readonly hidden aria-label="Overlay file contents"></textarea>
@@ -256,7 +268,8 @@
       <form id="pform" hidden>
         <p id="ppos"></p>
         <label>Name <input id="pname" required autocomplete="off"></label>
-        <label>Layer <input id="player" list="playerList" autocomplete="off"><datalist id="playerList"></datalist></label>
+        <label>Personal map <input id="pmap" list="pmapList" autocomplete="off"><datalist id="pmapList"></datalist></label>
+        <label>Layer <input id="player" list="playerList" autocomplete="off" placeholder="Same as the personal map"><datalist id="playerList"></datalist></label>
         <label>Description <textarea id="pdesc" rows="2"></textarea></label>
         <label>Other fields, one per line <textarea id="pfields" rows="2" placeholder="Rating: 4" autocapitalize="off" spellcheck="false"></textarea></label>
         <div class="row">
@@ -285,9 +298,9 @@ const CONFIG = window.MYMAPS_CONFIG || {};
 const DATA_SETTING = params.get("data") || CONFIG.data || "";
 const MANIFEST_URL = CONFIG.manifest || "data/sources.json";     // written by mymaps_export.py for several maps
 const DEFAULT_DATA_URL = "data/map.geojson";
-const overlaySetting = params.get("overlay") ?? CONFIG.overlay;
-const OVERLAY_URL = overlaySetting === "none" || overlaySetting === false ? null : overlaySetting || "data/overlay.geojson";
-const OVERLAY_LAYER = "My places";
+const OVERLAY_SETTING = params.get("overlay") ?? CONFIG.overlay ?? "";      // a path, several, "none" or false
+const DEFAULT_OVERLAY_URL = "data/overlay.geojson";
+const DEFAULT_PERSONAL = "My places";    // the personal map for places that name none
 const REFRESH_SECONDS = Math.max(Number(params.get("refresh")) || 300, 1);
 // SQLite compiled to WebAssembly (sql.js). MYMAPS_CONFIG.sqljs points this at your own copy.
 const SQLJS_BASE = CONFIG.sqljs || "https://cdn.jsdelivr.net/npm/sql.js@1.17.0/dist/";
@@ -299,8 +312,8 @@ const DRAW_KEYS = new Set(["marker-color", "stroke", "stroke-opacity", "stroke-w
 // Properties shown elsewhere in the popup, or used only for drawing.
 const POPUP_HIDDEN = new Set(["layer", "name", "description", "style_id", "gx_media_links", ...DRAW_KEYS]);
 // Columns left out of the results list for searches and conditions (a full SELECT shows what it selects).
-const LIST_HIDDEN = new Set(["id", "description", "geometry_type", "latitude", "longitude", "style_id", "gx_media_links"]);
-const BASE_COLUMNS = ["id", "layer", "name", "description", "geometry_type", "latitude", "longitude", "source"];
+const LIST_HIDDEN = new Set(["id", "description", "geometry_type", "latitude", "longitude", "mine", "style_id", "gx_media_links"]);
+const BASE_COLUMNS = ["id", "layer", "name", "description", "geometry_type", "latitude", "longitude", "source", "mine"];
 
 const $ = id => document.getElementById(id);
 
@@ -328,11 +341,19 @@ let columns = [];            // column names of the places table
 let records = [];            // one array per place, aligned with `columns`
 let searchText = new Map();  // place id -> lower-cased text of every field
 let mapSources = [];         // [{ url, label, name, doc }]: the maps as last loaded
-let fileOverlay = [];        // places from the overlay file
+let fileOverlay = [];        // your places from the overlay file(s)
+const fileMapName = new WeakMap();   // overlay-file place -> the personal map its file stands for
+let overlayUrls = [];        // overlay files as last resolved
+let currentIds = null;       // ids matching the current search (null = all)
+const hiddenSources = new Set();     // maps switched off in the My places panel
+try {
+  for (const name of JSON.parse(localStorage.getItem("mymaps-hidden-maps") || "[]")) hiddenSources.add(String(name));
+} catch (err) { /* nothing remembered */ }
 let localOverlay = [];       // places added in this browser that are not in the overlay file yet
 const origin = new WeakMap();   // place feature -> { source, overlay, local }
 const good = new Map();      // url -> last copy that loaded and parsed
 let manifestList = null;     // last list of maps read from sources.json
+let manifestOverlays = null; // last list of overlay files read from sources.json
 let severalSources = false;
 let lastText = null;         // signature of everything fetched; null until the first successful load
 let lastTitle = "";
@@ -424,8 +445,8 @@ function popup(feature) {
   root.className = "popup";
   add(root, "h3", toText(p.name) || "(unnamed)");
   const from = origin.get(feature) || {};
-  const tag = from.local ? "yours, on this device only" : from.overlay ? "yours" : severalSources ? from.source : "";
-  const line = [p.layer, tag].filter(Boolean).join(" · ");
+  const tag = from.overlay ? `${from.source} (yours${from.local ? ", on this device only" : ""})` : severalSources ? from.source : "";
+  const line = [p.layer !== from.source ? p.layer : "", tag].filter(Boolean).join(" · ");
   if (line) add(root, "div", line).className = "layer";
 
   const image = String(p.gx_media_links || "").split(/\s+/).find(u => /^https:\/\//.test(u));
@@ -441,7 +462,7 @@ function popup(feature) {
   const description = toText(p.description);
   if (description) add(root, "p", description);
 
-  const rows = Object.entries(p).filter(([k, v]) => !POPUP_HIDDEN.has(k) && v !== "" && v != null);
+  const rows = Object.entries(p).filter(([k, v]) => !POPUP_HIDDEN.has(k) && v !== "" && v != null && !(from.overlay && k === "overlay"));
   if (rows.length) {
     const table = add(root, "table");
     for (const [key, value] of rows) {
@@ -483,16 +504,14 @@ function render() {
   entries = new Map();
 
   const features = [];
-  const take = (list, info) => {
-    for (const f of list) {
-      if (!f || f.type !== "Feature" || !f.geometry) continue;
-      origin.set(f, info);
-      features.push(f);
-    }
+  const take = (f, info) => {
+    if (!f || f.type !== "Feature" || !f.geometry) return;
+    origin.set(f, info);
+    features.push(f);
   };
-  for (const src of mapSources) take(src.doc.features || [], { source: src.label });
-  take(fileOverlay, { source: "overlay", overlay: true });
-  take(localOverlay, { source: "overlay", overlay: true, local: true });
+  for (const src of mapSources) for (const f of src.doc.features || []) take(f, { source: src.label });
+  for (const f of fileOverlay) take(f, { source: personalMap(f), overlay: true });
+  for (const f of localOverlay) take(f, { source: personalMap(f), overlay: true, local: true });
   severalSources = new Set(features.map(f => origin.get(f).source)).size > 1;
 
   const idOf = new Map(features.map((f, i) => [f, i + 1]));
@@ -520,9 +539,21 @@ function render() {
     : titles.join(" + ").length <= 44 ? titles.join(" + ") : `${titles.length} maps`;
   document.title = title;
   const yours = fileOverlay.length + localOverlay.length;
+  const personal = personalMaps().length;
   summary = `${features.length} place${features.length === 1 ? "" : "s"} in ${names.length} layer${names.length === 1 ? "" : "s"}`
-    + (mapSources.length > 1 ? ` from ${mapSources.length} maps` : "") + (yours ? `, ${yours} of them yours` : "");
+    + (mapSources.length > 1 ? ` from ${mapSources.length} maps` : "")
+    + (yours ? `, ${yours} of them yours${personal > 1 ? ` in ${personal} personal maps` : ""}` : "");
   return title;
+}
+
+// The personal map one of your places belongs to: the one it names, else its file's, else the default.
+function personalMap(feature) {
+  return String((feature.properties || {}).overlay || fileMapName.get(feature) || DEFAULT_PERSONAL);
+}
+
+// Names of your personal maps, in the order they first appear.
+function personalMaps() {
+  return [...new Set([...fileOverlay, ...localOverlay].map(personalMap))];
 }
 
 function fitBounds(bounds) {
@@ -574,8 +605,10 @@ function buildRecords() {
   const used = new Set(BASE_COLUMNS);        // SQLite column names are case-insensitive
   const columnFor = new Map();
   for (const { feature } of entries.values()) {
+    const yours = origin.get(feature).overlay;
     for (const key of Object.keys(feature.properties || {})) {
       if (key === "layer" || key === "name" || key === "description" || DRAW_KEYS.has(key) || columnFor.has(key)) continue;
+      if (yours && key === "overlay") continue;        // shown as `source`, not as a field of its own
       let column = key;
       while (used.has(column.toLowerCase())) column = `data_${column}`;
       used.add(column.toLowerCase());
@@ -589,9 +622,10 @@ function buildRecords() {
     const p = feature.properties || {};
     const [lat, lng] = centre(feature.geometry);
     const row = [id, p.layer || null, toText(p.name) || null, toText(p.description) || null, feature.geometry.type, lat, lng,
-                 origin.get(feature).source, ...[...columnFor.keys()].map(key => sqlValue(p[key]))];
+                 origin.get(feature).source, origin.get(feature).overlay ? 1 : 0,
+                 ...[...columnFor.keys()].map(key => (origin.get(feature).overlay && key === "overlay" ? null : sqlValue(p[key])))];
     records.push(row);
-    searchText.set(id, row.filter((v, i) => v != null && i !== 0 && i !== 5 && i !== 6).join("\n").toLowerCase());
+    searchText.set(id, row.filter((v, i) => v != null && ![0, 5, 6, 8].includes(i)).join("\n").toLowerCase());
   }
 }
 
@@ -717,11 +751,12 @@ function showError(message) {
   $("qerror").hidden = false;
 }
 
-// Show only the places whose id is in `ids` (null = everything).
+// Show only the places whose id is in `ids` (null = everything), leaving out maps that are switched off.
 function applyFilter(ids) {
+  currentIds = ids;
   for (const entry of entries.values()) {
     const group = groups.get(entry.group);
-    const wanted = !ids || ids.has(entry.id);
+    const wanted = (!ids || ids.has(entry.id)) && !hiddenSources.has(origin.get(entry.feature).source);
     if (wanted && !group.hasLayer(entry.layer)) group.addLayer(entry.layer);
     else if (!wanted && group.hasLayer(entry.layer)) group.removeLayer(entry.layer);
   }
@@ -745,6 +780,8 @@ function showResults(mode, cols, rows, idIndex, ids) {
     add(head, "small", " · map not filtered (select id to filter it)");
   }
   if (rows.length > MAX_ROWS_SHOWN) add(head, "small", ` · first ${MAX_ROWS_SHOWN} listed`);
+  const off = ids ? [...ids].filter(id => hiddenSources.has(origin.get(entries.get(id).feature).source)).length : 0;
+  if (off) add(head, "small", ` · ${off} in maps that are switched off`);
   $("routeThese").hidden = !(ids && ids.size >= 1 && ids.size <= MAX_STOPS);
 
   const table = $("rtable");
@@ -1225,6 +1262,7 @@ try {
 let placeBtn = null;
 let editing = null;          // { feature (null for a new place), marker } while the form is open
 let placeNote = null;        // { text, warn }
+let lastPersonal = DEFAULT_PERSONAL;   // personal map offered for the next new place
 
 function saveLocalOverlay() {
   try { localStorage.setItem("mymaps-overlay", JSON.stringify(localOverlay)); return true; } catch (err) { return false; }
@@ -1274,14 +1312,19 @@ function openPlaceForm(feature, latlng) {
   editing = { feature: feature || null, marker };
 
   const p = feature ? feature.properties : {};
+  const mapName = feature ? personalMap(feature) : lastPersonal;
   $("pname").value = p.name || "";
-  $("player").value = p.layer || OVERLAY_LAYER;
+  $("pmap").value = mapName;
+  $("player").value = p.layer && p.layer !== mapName ? p.layer : "";
   $("pdesc").value = p.description || "";
-  $("pfields").value = Object.entries(p).filter(([k]) => !["layer", "name", "description"].includes(k))
+  $("pfields").value = Object.entries(p).filter(([k]) => !["layer", "name", "description", "overlay"].includes(k))
     .map(([k, v]) => `${k}: ${v}`).join("\n");
-  const layers = $("playerList");
-  layers.textContent = "";
-  for (const name of new Set([OVERLAY_LAYER, ...groups.keys()])) if (name) layers.appendChild(new Option(name));
+  const fill = (id, names) => {
+    $(id).textContent = "";
+    for (const name of new Set(names)) if (name) $(id).appendChild(new Option(name));
+  };
+  fill("pmapList", [DEFAULT_PERSONAL, ...personalMaps()]);
+  fill("playerList", groups.keys());
   $("pdelete").hidden = !feature;
   $("plist").hidden = true;
   $("pform").hidden = false;
@@ -1297,11 +1340,12 @@ function localOverlayChanged(text) {
   setStatus(lastTitle, `${summary}${dataChanged}${lastChecked}`);
 }
 
-// The whole overlay as a file: what is already in the overlay file plus this browser's places.
-function overlayText() {
-  const features = [...fileOverlay, ...localOverlay]
-    .map(f => JSON.stringify({ type: "Feature", id: f.id, geometry: f.geometry, properties: f.properties }));
-  return '{"type": "FeatureCollection", "name": "Overlay", "features": [\n' + features.join(",\n") + "\n]}\n";
+// Your places as an overlay file: what the overlay files already hold plus this
+// browser's places. `only` limits it to one personal map.
+function overlayText(only) {
+  const features = [...fileOverlay, ...localOverlay].filter(f => !only || personalMap(f) === only)
+    .map(f => JSON.stringify({ type: "Feature", id: f.id, geometry: f.geometry, properties: { ...f.properties, overlay: personalMap(f) } }));
+  return `{"type": "FeatureCollection", "name": ${JSON.stringify(only || "Overlay")}, "features": [\n` + features.join(",\n") + "\n]}\n";
 }
 
 function renderPlaces() {
@@ -1310,8 +1354,48 @@ function renderPlaces() {
   placeBtn.textContent = here ? `My places · ${here}` : "My places";
   const title = $("ptitle");
   title.textContent = "My places";
-  if (here || filed) add(title, "small", ` · ${[here && `${here} on this device`, filed && `${filed} in the overlay file`].filter(Boolean).join(", ")}`);
+  if (here || filed) add(title, "small", ` · ${[here && `${here} on this device`, filed && `${filed} saved in a file`].filter(Boolean).join(", ")}`);
+
+  // every map, public and personal, with a switch
+  const counts = new Map();
+  for (const { feature } of entries.values()) {
+    const from = origin.get(feature);
+    const row = counts.get(from.source) || { places: 0, yours: false, others: false };
+    row.places++;
+    if (from.overlay) row.yours = true; else row.others = true;
+    counts.set(from.source, row);
+  }
+  if (lastText !== null) for (const name of [...hiddenSources]) if (!counts.has(name)) hiddenSources.delete(name);   // forget maps that are gone
+  const maps = $("pmaps");
+  maps.textContent = "";
+  for (const [name, row] of counts) {
+    const li = add(maps, "li");
+    const label = add(li, "label");
+    const box = add(label, "input");
+    box.type = "checkbox";
+    box.checked = !hiddenSources.has(name);
+    box.onchange = () => {
+      if (box.checked) hiddenSources.delete(name); else hiddenSources.add(name);
+      try { localStorage.setItem("mymaps-hidden-maps", JSON.stringify([...hiddenSources])); } catch (err) { /* not remembered */ }
+      if (activeQuery) runQuery(activeQuery, { fit: false });    // also refreshes the result count's note
+      else applyFilter(currentIds);
+    };
+    add(label, "span", name).className = "sname";
+    add(li, "span", `${row.places} place${row.places === 1 ? "" : "s"}${row.yours ? (row.others ? ", some yours" : ", yours") : ""}`).className = "leg";
+  }
+  maps.hidden = counts.size < 2;
+
+  // what to export
+  const which = $("pwhich");
+  const chosen = which.value;
+  const personal = personalMaps();
+  which.textContent = "";
+  which.add(new Option(personal.length > 1 ? `All ${personal.length} personal maps` : "All my places", ""));
+  if (personal.length > 1) for (const name of personal) which.add(new Option(`Only: ${name}`, name));
+  which.value = personal.includes(chosen) ? chosen : "";
+  which.hidden = personal.length < 2;
   $("pdownload").disabled = $("pcopy").disabled = !(here || filed);
+
   $("pnote").hidden = !placeNote;
   if (placeNote) {
     $("pnote").textContent = placeNote.text;
@@ -1322,7 +1406,7 @@ function renderPlaces() {
   for (const feature of localOverlay) {
     const li = add(list, "li");
     add(li, "span", feature.properties.name || "(unnamed)").className = "sname";
-    add(li, "span", feature.properties.layer || "").className = "leg";
+    add(li, "span", personalMap(feature)).className = "leg";
     const edit = add(li, "button", "Edit");
     edit.type = "button";
     edit.className = "btn";
@@ -1342,14 +1426,16 @@ $("pform").addEventListener("submit", e => {
   e.preventDefault();
   if (!editing) return;
   const { lat, lng } = editing.marker.getLatLng();
+  lastPersonal = $("pmap").value.trim() || DEFAULT_PERSONAL;
   const properties = {
-    layer: $("player").value.trim() || OVERLAY_LAYER,
+    layer: $("player").value.trim() || lastPersonal,
     name: $("pname").value.trim(),
     description: $("pdesc").value.trim(),
+    overlay: lastPersonal,
   };
   for (const line of $("pfields").value.split("\n")) {
     const m = line.match(/^\s*([^:]+?)\s*:\s*(.*)$/);
-    if (m && !["layer", "name", "description"].includes(m[1].toLowerCase())) properties[m[1]] = m[2].trim();
+    if (m && !["layer", "name", "description", "overlay"].includes(m[1].toLowerCase())) properties[m[1]] = m[2].trim();
   }
   const feature = editing.feature || {
     type: "Feature",
@@ -1358,7 +1444,7 @@ $("pform").addEventListener("submit", e => {
   feature.geometry = { type: "Point", coordinates: [Number(lng.toFixed(6)), Number(lat.toFixed(6))] };
   feature.properties = properties;
   if (!editing.feature) localOverlay.push(feature);
-  localOverlayChanged(`Saved ${properties.name} on this device.`);
+  localOverlayChanged(`Saved ${properties.name} in ${lastPersonal}, on this device.`);
 });
 $("pdelete").addEventListener("click", () => {
   if (!editing || !editing.feature) return;
@@ -1366,26 +1452,34 @@ $("pdelete").addEventListener("click", () => {
   localOverlay = localOverlay.filter(f => f !== gone);
   localOverlayChanged(`Deleted ${gone.properties.name || "the place"}.`);
 });
+// Where an export belongs: everything replaces the overlay file; one personal map is a file to share or keep apart.
+function exportAdvice(only, verb) {
+  return only
+    ? `${verb} “${only}” on its own. To show it in a viewer, add the file to that viewer's overlay files.`
+    : `${verb} Save it as data/overlay.geojson, replacing what is there. Once the viewer finds these places in the file, it drops the copies kept on this device.`;
+}
 $("pdownload").addEventListener("click", () => {
+  const only = $("pwhich").value;
   const link = document.createElement("a");
-  link.href = URL.createObjectURL(new Blob([overlayText()], { type: "application/geo+json" }));
-  link.download = "overlay.geojson";
+  link.href = URL.createObjectURL(new Blob([overlayText(only)], { type: "application/geo+json" }));
+  link.download = only ? `${only.replace(/[^\p{L}\p{N}]+/gu, "-").replace(/^-|-$/g, "").toLowerCase() || "overlay"}.geojson` : "overlay.geojson";
   link.click();
   setTimeout(() => URL.revokeObjectURL(link.href), 10000);
-  placeNote = { text: "Save the file as data/overlay.geojson next to the map data. Once the viewer finds these places there, it drops the copies kept on this device." };
+  placeNote = { text: exportAdvice(only, "Downloaded.") };
   renderPlaces();
 });
 $("pcopy").addEventListener("click", async () => {
-  const text = overlayText();
+  const only = $("pwhich").value;
+  const text = overlayText(only);
   try {
     await navigator.clipboard.writeText(text);
-    placeNote = { text: "Copied. Paste it into data/overlay.geojson, replacing what is there." };
+    placeNote = { text: exportAdvice(only, "Copied.") };
     $("pexport").hidden = true;
   } catch (err) {
     $("pexport").value = text;                      // clipboard refused: show it to copy by hand
     $("pexport").hidden = false;
     $("pexport").select();
-    placeNote = { text: "Copy the text below into data/overlay.geojson, replacing what is there." };
+    placeNote = { text: exportAdvice(only, "Copy the text below.") };
   }
   renderPlaces();
 });
@@ -1473,23 +1567,34 @@ async function getFile(url, optional = false) {
   }
 }
 
-// Which maps to show: those named in the page address or settings, else the
-// list the exporter wrote for several maps, else the single default file.
+// Which files to show. Maps: those named in the page address or settings, else
+// the list the exporter wrote for several maps, else the single default file.
+// Overlays: the same order of precedence, with the list under "overlays" in
+// sources.json, which you maintain by hand.
 async function resolveSources() {
-  const named = Array.isArray(DATA_SETTING) ? DATA_SETTING : String(DATA_SETTING).split(",").map(u => u.trim()).filter(Boolean);
-  if (named.length) return named.map(item => (typeof item === "string" ? { url: item } : item));
   try {
     const res = await fetch(MANIFEST_URL, { cache: "no-cache" });
     if (res.ok) {
+      const manifest = await res.json();
       const folder = MANIFEST_URL.replace(/[^/]*$/, "");
-      const list = ((await res.json()).sources || []).filter(src => src && typeof src.file === "string")
+      const list = (manifest.sources || []).filter(src => src && typeof src.file === "string")
         .map(src => ({ url: folder + src.file, label: src.label, name: src.name }));
       manifestList = list.length ? list : null;
+      const extra = (manifest.overlays || []).filter(file => typeof file === "string").map(file => folder + file);
+      manifestOverlays = extra.length ? extra : null;
     } else if (res.status === 404) {
-      manifestList = null;
+      manifestList = manifestOverlays = null;
     }
-  } catch (err) { /* keep whatever list we had */ }
-  return manifestList || [{ url: DEFAULT_DATA_URL }];
+  } catch (err) { /* keep whatever lists we had */ }
+
+  const asList = setting => (Array.isArray(setting) ? setting : String(setting).split(",").map(u => u.trim()).filter(Boolean));
+  const named = asList(DATA_SETTING);
+  const maps = named.length ? named.map(item => (typeof item === "string" ? { url: item } : item))
+    : manifestList || [{ url: DEFAULT_DATA_URL }];
+  const overlays = OVERLAY_SETTING === false || OVERLAY_SETTING === "none" ? []
+    : asList(OVERLAY_SETTING).length ? asList(OVERLAY_SETTING)
+    : manifestOverlays || [DEFAULT_OVERLAY_URL];
+  return { maps, overlays };
 }
 
 // Redraw from what is loaded, rebuild the places table, and re-apply the current search.
@@ -1498,13 +1603,17 @@ function rebuild(fit) {
   buildRecords();
   buildDb();
   updateHelp();
+  applyFilter(null);                                 // maps that are switched off stay off
   if (activeQuery) runQuery(activeQuery, { fit });   // keep the current filter across refreshes
   renderPlaces();
 }
 
 async function load() {
-  const sources = await resolveSources();
-  const [overlay, ...files] = await Promise.all([OVERLAY_URL ? getFile(OVERLAY_URL, true) : null, ...sources.map(src => getFile(src.url))]);
+  const { maps: sources, overlays } = await resolveSources();
+  const [files, overlayFiles] = await Promise.all([
+    Promise.all(sources.map(src => getFile(src.url))),
+    Promise.all(overlays.map(url => getFile(url, true))),
+  ]);
   const problems = [];
   const loaded = [];
   sources.forEach((src, i) => {
@@ -1514,7 +1623,10 @@ async function load() {
     const stem = src.url.replace(/^.*\//, "").replace(/\.[^.]*$/, "");
     loaded.push({ url: src.url, label: src.label || stem, name: src.name || file.doc.name || "", doc: file.doc, text: file.text, modified: file.modified });
   });
-  if (overlay && overlay.error) problems.push(`Couldn't load your places from ${OVERLAY_URL} (${overlay.error}).${overlay.doc ? " Showing the last good copy." : ""}`);
+  overlays.forEach((url, i) => {
+    const file = overlayFiles[i];
+    if (file && file.error) problems.push(`Couldn't load your places from ${url} (${file.error}).${file.doc ? " Showing the last good copy." : ""}`);
+  });
 
   if (!loaded.length) {
     const hint = location.protocol === "file:"
@@ -1524,16 +1636,28 @@ async function load() {
     return;
   }
 
-  const overlayDoc = overlay && overlay.doc;
-  const signature = JSON.stringify([loaded.map(src => [src.url, src.label, src.name, src.text]), overlayDoc ? overlay.text : null]);
+  const signature = JSON.stringify([loaded.map(src => [src.url, src.label, src.name, src.text]),
+                                    overlays.map((url, i) => [url, overlayFiles[i] && overlayFiles[i].doc ? overlayFiles[i].text : null])]);
   if (signature !== lastText) {
     const firstLoad = lastText === null;
     mapSources = loaded;
-    fileOverlay = ((overlayDoc && overlayDoc.features) || []).filter(f => f && f.type === "Feature" && f.geometry);
-    for (const f of fileOverlay) {
-      f.properties = f.properties || {};
-      if (!f.properties.layer) f.properties.layer = OVERLAY_LAYER;
-    }
+    overlayUrls = overlays;
+    fileOverlay = [];
+    const seen = new Set();                       // the same place in two overlay files counts once
+    overlays.forEach((url, i) => {
+      const doc = overlayFiles[i] && overlayFiles[i].doc;
+      if (!doc) return;
+      // A file stands for the personal map it is named after; "Overlay" is the name of the catch-all file.
+      const fileName = doc.name && doc.name !== "Overlay" ? String(doc.name) : DEFAULT_PERSONAL;
+      for (const f of doc.features || []) {
+        if (!f || f.type !== "Feature" || !f.geometry || (f.id && seen.has(f.id))) continue;
+        if (f.id) seen.add(f.id);
+        f.properties = f.properties || {};
+        fileMapName.set(f, fileName);
+        if (!f.properties.layer) f.properties.layer = personalMap(f);
+        fileOverlay.push(f);
+      }
+    });
     // Places saved on this device that have now arrived in the overlay file are no longer needed here.
     const filed = new Set(fileOverlay.map(f => f.id).filter(Boolean));
     if (localOverlay.some(f => filed.has(f.id))) {

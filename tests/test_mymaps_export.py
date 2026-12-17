@@ -441,6 +441,24 @@ class SeveralMaps(unittest.TestCase):
         self.assertEqual([s["file"] for s in self.manifest()], ["cafes.geojson"])
 
 
+    def test_your_overlay_list_is_kept_and_its_files_are_protected(self):
+        self.out.mkdir()
+        family = self.out / "family.geojson"
+        family.write_text('{"type": "FeatureCollection", "name": "Family", "features": []}')
+        (self.out / "sources.json").write_text(json.dumps({"overlays": ["overlay.geojson", "family.geojson"], "note": "mine"}))
+        code, _ = self.run_main(f"cafes={self.cafes}", f"rides={self.rides}")
+        self.assertEqual(code, 0)
+        doc = json.loads((self.out / "sources.json").read_text())
+        self.assertEqual([s["label"] for s in doc["sources"]], ["cafes", "rides"])
+        self.assertEqual(doc["overlays"], ["overlay.geojson", "family.geojson"])
+        self.assertEqual(doc["note"], "mine")
+        before = family.read_text()
+        code, err = self.run_main(f"cafes={self.cafes}", f"Family={self.rides}")
+        self.assertEqual(code, 1)
+        self.assertIn("one of your overlay files", err)
+        self.assertEqual(family.read_text(), before)
+
+
 class Overlay(unittest.TestCase):
     def test_no_pull_ever_touches_the_overlay(self):
         with tempfile.TemporaryDirectory() as d:

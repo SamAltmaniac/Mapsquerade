@@ -7,9 +7,9 @@ it that works without Google:
 - **Viewer** (`viewer.html`): layers, popups, text and SQL search, multi-stop
   routing with stop-order optimisation, and a crawl planner (most stops in a
   set time).
-- **Your own places**: an overlay kept in its own file, shown on top of the
-  public data and never touched by a pull. Several public maps can be shown
-  together.
+- **Your own places**: personal maps, as many as you like, kept in an overlay
+  file of their own, shown on top of the public data and never touched by a
+  pull. Several public maps can be shown together.
 - **Scheduled pull**: a GitHub Actions workflow that commits the data to this
   repo, and/or a NixOS module that updates and serves it on your own machine.
 
@@ -54,9 +54,11 @@ Type in the box at the top and press Enter.
 
 SQL is SQLite, running in the browser. There is one table, `places`, with
 `id`, `layer`, `name`, `description`, `geometry_type`, `latitude`, `longitude`,
-`source` and one column per custom field in the map. `source` is the map a
-place came from (`map` for a single map), or `overlay` for your own places. **Fields** lists the columns; tap
-one to insert it (names with spaces need double quotes, which it adds).
+`source`, `mine` and one column per custom field in the map. `source` is the
+name of the map a place belongs to: a public map (`map` when there is only
+one) or one of your personal maps. `mine` is 1 for your own places and 0 for
+the rest. **Fields** lists the columns; tap one to insert it (names with
+spaces need double quotes, which it adds).
 
 - Plain numbers are stored as numbers, so `Rating >= 4` compares numerically.
   Values with a leading zero (phone numbers, postcodes) stay text.
@@ -67,33 +69,61 @@ one to insert it (names with spaces need double quotes, which it adds).
 - The table is read-only and is rebuilt on every data refresh. The current
   search stays applied across refreshes and is kept in the page URL (`?q=`).
 
-### Your own places (the overlay)
+### Your own places (personal maps)
 
-Places you add are kept apart from the public map's data, in
+Places you add are kept apart from the public maps' data, in
 `data/overlay.geojson`. The exporter refuses to write that file, so a refresh
 of the public data can add, move or remove its places without ever affecting
-yours. The viewer merges the two each time it loads: your places get a dark
-ring, appear in search and SQL with `source = 'overlay'`, and can be routed
-and crawled like any other.
+yours. The viewer merges everything each time it loads: your places get a
+dark ring, appear in search and SQL with `mine = 1`, and can be routed and
+crawled like any other.
 
-To add one, open **My places**, then long-press the map or use **Add a
-place**. Drag the pin, give it a name, a layer (an existing one such as
-`Pubs`, or the default `My places`) and any other fields as `Field: value`
-lines. Places saved this way can be edited or deleted from their popup.
+Your places are grouped into **personal maps**, as many as you like: "Pubs to
+try", "Family", "Client sites". Every place belongs to one, and that name is
+its `source`, so `source = 'Family'` finds them. A personal map is separate
+from a layer: a place in "Pubs to try" can sit in the public `Pubs` layer and
+share its colour, or keep a layer of its own.
+
+To add a place, open **My places**, then long-press the map or use **Add a
+place**. Drag the pin, give it a name and choose its personal map: pick an
+existing one or type a new name to start another. Layer and other fields
+(`Field: value` lines) are optional. Places saved this way can be edited or
+deleted from their popup.
+
+**My places** also lists every map, public and personal, with a switch to
+hide or show each one. Hidden maps stay out of routes and crawls too, and the
+choice is remembered on that device.
 
 A static page cannot write files, so new places are first stored in the
 browser, on that device only. To make them permanent and visible everywhere:
 
-1. **Download overlay file** (or **Copy overlay**). It holds everything in the
-   current overlay file plus the places on this device.
+1. **Download** (or **Copy**) with "All personal maps" selected. The result
+   holds everything in the overlay file plus the places on this device.
 2. Save it as `data/overlay.geojson` and commit it.
 3. When the viewer next finds those places in the file, it drops the device's
    copies.
 
+To hand one personal map to someone else, pick it in the same list before
+downloading: you get a file with just that map.
+
 The file is ordinary GeoJSON with one feature per line, so it can also be
-edited by hand: each feature needs a `geometry` and a `properties.name`;
-`layer`, `description` and any other properties are optional. An overlay only
-adds places. It cannot hide or change a place on the public map.
+edited by hand. Each feature needs a `geometry` and a `properties.name`. Its
+personal map is `properties.overlay`; without one it takes the file's own
+`name`, and failing that "My places". `layer`, `description` and any other
+properties are optional. Personal maps only add places. They cannot hide or
+change a place on a public map.
+
+One file can hold all your personal maps, and that is the simplest setup. If
+you would rather keep some in files of their own (one shared with a friend,
+say), list them in `data/sources.json`:
+
+```json
+{ "overlays": ["overlay.geojson", "family.geojson"] }
+```
+
+The exporter keeps that list when it rewrites the file, never writes the
+files named in it, and refuses to give a public map the same name as one of
+them. `viewer.html?overlay=a.geojson,b.geojson` does the same for one visit.
 
 ### Several maps
 
@@ -178,7 +208,7 @@ To change the defaults without editing `viewer.html`, define
 <script>
 window.MYMAPS_CONFIG = {
   data: "data/map.geojson",   // where the GeoJSON is; an array for several maps
-  overlay: "data/overlay.geojson",   // your own places, or false
+  overlay: "data/overlay.geojson",   // your own places: a path, an array, or false
   router: "none",             // an OSRM URL, or "none"
   mode: "foot",               // travel mode selected at first
   sqljs: "./",                // your own copy of sql.js instead of the CDN

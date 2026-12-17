@@ -13,8 +13,8 @@ SOURCE is one of:
 With several named sources each map is written to FOLDER/NAME.geojson, and
 FOLDER/sources.json lists them so the viewer shows them together.
 
-Nothing here ever writes overlay.geojson: that file holds places you add
-yourself, and it survives every pull.
+Nothing here ever writes overlay.geojson, or any file listed under "overlays"
+in sources.json: those hold places you add yourself, and they survive every pull.
 
 Standard library only.
 """
@@ -590,9 +590,18 @@ def export_collection(labelled: list[tuple[str | None, str]], args: argparse.Nam
     folder = Path(args.output or "data")
     manifest_path = folder / "sources.json"
     try:
-        previous = {s["label"]: s for s in json.loads(manifest_path.read_text(encoding="utf-8"))["sources"]}
-    except (OSError, ValueError, KeyError, TypeError):
-        previous = {}
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        if not isinstance(manifest, dict):
+            manifest = {}
+    except (OSError, ValueError):
+        manifest = {}
+    previous = {s["label"]: s for s in manifest.get("sources") or [] if isinstance(s, dict) and "label" in s}
+
+    # Files you listed as overlays in sources.json are yours; a map may not take their names.
+    yours = {Path(f).stem.lower() for f in manifest.get("overlays") or [] if isinstance(f, str) and "/" not in f}
+    for label in labels:
+        if label.lower() in yours:
+            raise ExportError(f"'{label}' is the name of one of your overlay files in {manifest_path}; pick another name for the map.")
 
     sources, failed = [], 0
     for label, source in labelled:
@@ -607,7 +616,9 @@ def export_collection(labelled: list[tuple[str | None, str]], args: argparse.Nam
                                 "name": previous.get(label, {}).get("name", label)})
 
     if args.format in ("geojson", "both") and sources:
-        text = json.dumps({"sources": sources}, indent=2, ensure_ascii=False) + "\n"
+        # Everything else in the file (such as your "overlays" list) is kept as it was.
+        kept = {key: value for key, value in manifest.items() if key != "sources"}
+        text = json.dumps({"sources": sources, **kept}, indent=2, ensure_ascii=False) + "\n"
         changed = write_if_changed(manifest_path, text.encode("utf-8"))
         print(f"{manifest_path} ({'updated' if changed else 'unchanged'}): {len(sources)} map(s)", file=sys.stderr)
     return 1 if failed else 0
