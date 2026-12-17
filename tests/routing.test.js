@@ -208,3 +208,135 @@ test("formatting", () => {
   assert.equal(R.formatDuration(3900), "1 h 05 min");
   assert.equal(R.formatDuration(null), "");
 });
+
+// ---------------------------------------------------------------- crawl
+
+// Travel times are shortest paths, so going via a third place is never quicker
+// than going direct. Random matrices need closing under that rule to be realistic.
+function shortestPaths(matrix) {
+  const d = matrix.map(row => row.slice());
+  const n = d.length;
+  for (let k = 0; k < n; k++) for (let i = 0; i < n; i++) for (let j = 0; j < n; j++) {
+    if (d[i][k] + d[k][j] < d[i][j]) d[i][j] = d[i][k] + d[k][j];
+  }
+  return d;
+}
+
+function* subsets(items) {
+  for (let mask = 0; mask < 1 << items.length; mask++) yield items.filter((_, i) => mask & (1 << i));
+}
+
+// Most stops that fit, and the quickest total among plans with that many.
+function bruteCrawl(matrix, start, end, candidates, budget, dwell) {
+  let best = { count: -1, total: Infinity };
+  for (const chosen of subsets(candidates)) {
+    for (const order of permutations(chosen)) {
+      let travel = 0, at = start;
+      for (const stop of order) { travel += matrix[at][stop]; at = stop; }
+      const total = travel + matrix[at][end] + dwell * order.length;
+      if (total > budget) continue;
+      if (order.length > best.count || (order.length === best.count && total < best.total)) best = { count: order.length, total };
+    }
+  }
+  return best;
+}
+
+function assertValidCrawl(plan, matrix, { start, end, candidates, budget, dwell }) {
+  assert.equal(new Set(plan.order).size, plan.order.length, "no stop twice");
+  for (const stop of plan.order) assert.ok(candidates.includes(stop) && stop !== start && stop !== end);
+  let travel = 0, at = start;
+  for (const stop of plan.order) { travel += matrix[at][stop]; at = stop; }
+  travel += matrix[at][end];
+  assert.ok(Math.abs(plan.travel - travel) < 1e-6, "reported travel matches the order");
+  assert.ok(Math.abs(plan.total - (travel + dwell * plan.order.length)) < 1e-6);
+  assert.ok(plan.total <= budget + 1e-6, "within the budget");
+}
+
+for (const loop of [false, true]) {
+  test(`crawl: exact planner matches brute force (${loop ? "loop" : "start to destination"})`, () => {
+    const rand = rng(99);
+    for (let trial = 0; trial < 80; trial++) {
+      const m = 1 + (trial % 6);                                // 1..6 candidates
+      const n = m + (loop ? 1 : 2);
+      const matrix = shortestPaths(randomMatrix(n, rand, trial % 2 === 0));   // two-way and one-way-street cases
+      const start = 0, end = loop ? 0 : n - 1;
+      const candidates = Array.from({ length: m }, (_, i) => i + 1);
+      const options = { start, end, candidates, budget: 20 + Math.floor(rand() * 200), dwell: Math.floor(rand() * 30) };
+      const plan = R.solveCrawl(matrix, options);
+      const best = bruteCrawl(matrix, start, end, candidates, options.budget, options.dwell);
+      if (best.count < 0) { assert.equal(plan.feasible, false); continue; }
+      assert.equal(plan.feasible, true);
+      assertValidCrawl(plan, matrix, options);
+      assert.equal(plan.order.length, best.count, `trial ${trial}: stop count`);
+      assert.ok(Math.abs(plan.total - best.total) < 1e-6, `trial ${trial}: quickest among the largest`);
+    }
+  });
+
+  test(`crawl: approximate planner is valid and near the optimum (${loop ? "loop" : "start to destination"})`, () => {
+    const rand = rng(5);
+    let optimal = 0, trials = 0;
+    for (let trial = 0; trial < 60; trial++) {
+      const m = 5 + (trial % 5);                                // 5..9 candidates: still brute-forceable
+      const points = Array.from({ length: m + 2 }, () => ({ lat: -35.3 + rand() * 0.04, lng: 149.1 + rand() * 0.05 }));
+      const metres = R.haversineMatrix(loop ? points.slice(0, m + 1) : points);
+      const matrix = metres.map(row => row.map(v => v / 1.3));  // seconds at walking pace
+      const start = 0, end = loop ? 0 : m + 1;
+      const candidates = Array.from({ length: m }, (_, i) => i + 1);
+      const options = { start, end, candidates, budget: 3600 + Math.floor(rand() * 7200), dwell: 900 };
+      const plan = R.solveCrawl(matrix, { ...options, exactLimit: 0 });      // force the heuristic
+      const exact = R.solveCrawl(matrix, options);
+      assert.equal(exact.exact, true);
+      if (!exact.feasible) { assert.equal(plan.feasible, false); continue; }
+      assertValidCrawl(plan, matrix, options);
+      assert.ok(plan.order.length >= exact.order.length - 1, `trial ${trial}: at most one stop short`);
+      trials++;
+      if (plan.order.length === exact.order.length) optimal++;
+    }
+    assert.ok(optimal / trials >= 0.9, `matched the optimum in only ${optimal}/${trials}`);
+  });
+}
+
+test("crawl: larger sets stay valid and use the time available", () => {
+  const rand = rng(11);
+  const points = Array.from({ length: 62 }, () => ({ lat: -35.3 + rand() * 0.05, lng: 149.1 + rand() * 0.06 }));
+  const matrix = R.haversineMatrix(points).map(row => row.map(v => v / 1.3));
+  const options = { start: 0, end: 61, candidates: Array.from({ length: 60 }, (_, i) => i + 1), budget: 4 * 3600, dwell: 20 * 60 };
+  const plan = R.solveCrawl(matrix, options);
+  assertValidCrawl(plan, matrix, options);
+  assert.equal(plan.exact, false);
+  assert.ok(plan.order.length >= 5, `only ${plan.order.length} stops`);
+  // No unchosen stop could still be squeezed in anywhere.
+  const chosen = new Set(plan.order);
+  const path = [0, ...plan.order, 61];
+  for (const u of options.candidates) {
+    if (chosen.has(u)) continue;
+    for (let i = 0; i + 1 < path.length; i++) {
+      const extra = matrix[path[i]][u] + matrix[u][path[i + 1]] - matrix[path[i]][path[i + 1]];
+      assert.ok(plan.total + extra + options.dwell > options.budget, `stop ${u} would still fit`);
+    }
+  }
+});
+
+test("crawl: edge cases", () => {
+  // Four places 10 minutes apart along one road: 0 - 1 - 2 - 3.
+  const m = [0, 10, 20, 30].map(a => [0, 10, 20, 30].map(b => Math.abs(a - b)));
+  const base = { start: 0, end: 3, candidates: [1, 2] };
+  // Not even the direct trip fits.
+  assert.deepEqual(R.solveCrawl(m, { ...base, budget: 29 }), { order: [], travel: 30, total: 30, feasible: false, exact: true });
+  // Stops on the way cost no extra travel, so only the stop time limits them.
+  assert.deepEqual(R.solveCrawl(m, { ...base, budget: 30, dwell: 0 }).order, [1, 2]);
+  assert.deepEqual(R.solveCrawl(m, { ...base, budget: 30, dwell: 5 }).order, []);
+  assert.equal(R.solveCrawl(m, { ...base, budget: 40, dwell: 10 }).order.length, 1);
+  assert.deepEqual(R.solveCrawl(m, { ...base, budget: 50, dwell: 10 }), { order: [1, 2], travel: 30, total: 50, feasible: true, exact: true });
+  assert.deepEqual(R.solveCrawl(m, { ...base, budget: 1000, dwell: 2000 }).order, []);
+  // Endpoints and duplicates among the candidates are ignored; no candidates is fine.
+  assert.deepEqual(R.solveCrawl(m, { start: 0, end: 3, candidates: [0, 3, 1, 1, 2], budget: 30 }).order, [1, 2]);
+  assert.deepEqual(R.solveCrawl(m, { start: 0, end: 3, candidates: [], budget: 100 }).order, []);
+  // A loop: out and back, visiting what fits.
+  assert.deepEqual(R.solveCrawl(m, { start: 0, end: 0, candidates: [1, 2, 3], budget: 5 }), { order: [], travel: 0, total: 0, feasible: true, exact: true });
+  assert.deepEqual(R.solveCrawl(m, { start: 0, end: 0, candidates: [1, 2, 3], budget: 45, dwell: 2 }).order.slice().sort(), [1, 2]);
+  assert.equal(R.solveCrawl(m, { start: 0, end: 0, candidates: [1, 2, 3], budget: 66, dwell: 2 }).total, 66);
+  // Unreachable stops (null from the router) are never chosen.
+  const broken = [[0, null, 5], [null, 0, null], [5, null, 0]];
+  assert.deepEqual(R.solveCrawl(broken, { start: 0, end: 2, candidates: [1], budget: 1e6 }).order, []);
+});

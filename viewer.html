@@ -30,6 +30,9 @@
   result ("Route these"), or by long-pressing the map while the panel is open.
   "Optimise order" solves the visiting order (routing.js); directions and
   travel times come from an OSRM server, to which the stop coordinates are sent.
+  "Crawl" takes the first stop as the start and the last as the destination
+  (or loops back with "Return to start"), and fills in as many of the places
+  currently shown on the map as fit in the time given.
 -->
 <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/leaflet@1.9.4/dist/leaflet.css">
 <style>
@@ -103,8 +106,12 @@
   #rempty, #rnote { margin: 9px 0; font-size: 13px; color: var(--muted); }
   #rnote.warn { color: var(--bad); }
   #ractions { display: flex; flex-wrap: wrap; gap: 6px; }
-  #directions { margin-top: 10px; font-size: 13px; }
-  #directions summary { cursor: pointer; font-weight: 600; }
+  #directions, #crawl { margin-top: 10px; font-size: 13px; }
+  #directions summary, #crawl summary { cursor: pointer; font-weight: 600; }
+  #crawl p { margin: 7px 0; color: var(--muted); }
+  #crawlOpts { display: flex; flex-wrap: wrap; gap: 6px 16px; margin-bottom: 9px; }
+  #crawlOpts label { display: inline-flex; align-items: center; gap: 5px; }
+  #crawlOpts input { width: 3.6em; font: inherit; font-size: 16px; padding: 2px 4px; }
   #directions h5 { margin: 10px 0 3px; font-size: 13px; }
   #directions ol { margin: 0; padding-left: 22px; }
   #directions li span { color: var(--muted); white-space: nowrap; }
@@ -166,6 +173,17 @@
         <button id="rclear" class="btn" type="button">Clear</button>
       </div>
       <p id="rnote" hidden></p>
+      <details id="crawl">
+        <summary>Crawl: fit in as many places as time allows</summary>
+        <p id="crawlFrom"></p>
+        <div id="crawlOpts">
+          <label>Time available
+            <input id="crawlH" type="number" min="0" max="24" step="1" inputmode="numeric" aria-label="hours"> h
+            <input id="crawlM" type="number" min="0" max="59" step="5" inputmode="numeric" aria-label="minutes"> min</label>
+          <label>At each stop <input id="crawlDwell" type="number" min="0" max="600" step="5" inputmode="numeric"> min</label>
+        </div>
+        <button id="crawlGo" class="btn primary" type="button">Plan crawl</button>
+      </details>
       <details id="directions" hidden><summary>Directions</summary><div id="steps"></div></details>
     </div>
   </div>
@@ -598,6 +616,10 @@ function focusPlace(entry) {
 // ---------------------------------------------------------------- routing
 
 const MAX_STOPS = 25;
+const MAX_CRAWL_CANDIDATES = 40;   // places sent to the routing server for one crawl plan
+// Speeds in m/s: "typical" estimates travel time when no routing server answers,
+// "fastest" rules out places that could not fit even in a straight line.
+const PACE = { foot: { typical: 1.3, fastest: 2 }, bike: { typical: 4.2, fastest: 9 }, car: { typical: 11, fastest: 33 } };
 // OSRM servers by travel mode. The defaults are the public FOSSGIS servers
 // (fair use only). ?router=URL uses one server for everything; ?router=none
 // sends nothing anywhere and draws straight lines.
@@ -611,7 +633,8 @@ const ROUTERS = routerParam === "none" ? {}
     };
 
 // Stops are stored by coordinate, not place id, so they survive data refreshes.
-const route = { stops: [], mode: Object.keys(ROUTERS)[0] || "", metric: "duration", roundTrip: false, fixedEnd: false };
+const route = { stops: [], mode: Object.keys(ROUTERS)[0] || "", metric: "duration", roundTrip: false, fixedEnd: false,
+                crawl: { minutes: 180, dwell: 20 } };
 try {
   const saved = JSON.parse(localStorage.getItem("mymaps-route") || "{}");
   if (Array.isArray(saved.stops)) {
@@ -622,6 +645,8 @@ try {
   if (saved.metric === "distance") route.metric = "distance";
   route.roundTrip = Boolean(saved.roundTrip);
   route.fixedEnd = Boolean(saved.fixedEnd);
+  const clamp = (v, lo, hi, fallback) => (Number.isFinite(v) ? Math.min(Math.max(Math.round(v), lo), hi) : fallback);
+  if (saved.crawl) route.crawl = { minutes: clamp(saved.crawl.minutes, 0, 1499, 180), dwell: clamp(saved.crawl.dwell, 0, 600, 20) };
 } catch (err) { /* storage unavailable or corrupt: start empty */ }
 
 let routeResult = null;      // last drawn route (Routing.parseRoute shape)
@@ -687,8 +712,12 @@ function moveStop(i, delta) {
 }
 
 // Call after any change to the stops or options: save, redraw, re-route.
-function routeChanged({ fit = false } = {}) {
+function saveRoute() {
   try { localStorage.setItem("mymaps-route", JSON.stringify(route)); } catch (err) { /* not saved; fine */ }
+}
+
+function routeChanged({ fit = false } = {}) {
+  saveRoute();
   routeResult = null;
   renderRoute();
   clearTimeout(routeTimer);
@@ -771,6 +800,80 @@ async function optimise() {
   routeChanged({ fit: true });
 }
 
+// Places currently drawn on the map: inside the active search and with their layer switched on.
+function placesShown() {
+  const shown = [];
+  for (const entry of entries.values()) {
+    const group = groups.get(entry.group);
+    if (!map.hasLayer(group) || !group.hasLayer(entry.layer)) continue;
+    const [lat, lng] = centre(entry.feature.geometry);
+    if (lat != null) shown.push({ name: toText((entry.feature.properties || {}).name) || "(unnamed)", lat, lng });
+  }
+  return shown;
+}
+
+// Fit as many of the shown places as possible between the first stop and the
+// last (or back to the first), within the time given.
+async function planCrawl() {
+  const loop = route.roundTrip;
+  const start = route.stops[0];
+  const end = loop ? start : route.stops[route.stops.length - 1];
+  const budget = route.crawl.minutes * 60;
+  const dwell = route.crawl.dwell * 60;
+  const pace = PACE[route.mode] || PACE.car;
+  const same = (a, b) => Math.abs(a.lat - b.lat) < 1e-6 && Math.abs(a.lng - b.lng) < 1e-6;
+  const via = p => Routing.haversine(start, p) + Routing.haversine(p, end);
+
+  // Drop places that could not fit even in a straight line, then keep those nearest the direct line.
+  const possible = placesShown()
+    .filter(p => !same(p, start) && !same(p, end) && via(p) / pace.fastest + dwell <= budget)
+    .sort((a, b) => via(a) - via(b));
+  const pool = possible.slice(0, MAX_CRAWL_CANDIDATES);
+  const points = loop ? [start, ...pool] : [start, ...pool, end];
+
+  const button = $("crawlGo");
+  button.disabled = true;
+  button.textContent = "Planning…";
+  let matrix = null;
+  const router = ROUTERS[route.mode];
+  if (router && points.length >= 2) {
+    try {
+      matrix = Routing.parseTable(await fetchJson(Routing.tableUrl(router.url, points)), points.length).durations;
+    } catch (err) { /* estimate below */ }
+  }
+  const estimated = !matrix;
+  if (estimated) matrix = Routing.haversineMatrix(points).map(row => row.map(metres => (metres * 1.3) / pace.typical));
+  if (route.stops[0] !== start || route.roundTrip !== loop || (!loop && route.stops[route.stops.length - 1] !== end)) {
+    renderRoute();                   // the list was edited while we waited; this plan is stale
+    return;
+  }
+
+  const plan = Routing.solveCrawl(matrix, {
+    start: 0, end: loop ? 0 : points.length - 1, candidates: pool.map((_, i) => i + 1), budget, dwell,
+  });
+  const time = Routing.formatDuration;
+  const caveat = estimated ? " Travel times are estimates from straight-line distances, as no routing server answered." : "";
+  if (!plan.feasible) {
+    setNote(`Getting from ${start.name} to ${end.name} takes about ${time(plan.travel)}, more than the ${time(budget)} available.${caveat}`, true);
+    renderRoute();
+    return;
+  }
+  const chosen = plan.order.map(i => points[i]);
+  route.stops = loop ? [start, ...chosen] : [start, ...chosen, end];
+  if (!loop) route.fixedEnd = true;
+  if (!chosen.length) {
+    setNote((possible.length ? `No stop fits in ${time(budget)} with ${time(dwell)} at each.`
+      : "None of the places shown on the map is close enough to fit in that time.") + caveat, true);
+  } else {
+    const k = chosen.length;
+    setNote(`${k} stop${k === 1 ? "" : "s"} fit: ${time(plan.travel)} travelling + ${time(dwell * k)} at stops = ${time(plan.total)} of ${time(budget)}.`
+      + ` Chosen from ${possible.length} place${possible.length === 1 ? "" : "s"} within reach`
+      + (possible.length > pool.length ? `, considering the ${pool.length} nearest the direct line` : "")
+      + (plan.exact ? "." : "; a close approximation for this many.") + caveat);
+  }
+  routeChanged({ fit: true });
+}
+
 function renderRoute() {
   const n = route.stops.length;
   routeBtn.textContent = n ? `Route · ${n}` : "Route";
@@ -850,6 +953,20 @@ function renderRoute() {
   $("rnote").textContent = [routeNote && routeNote.text, problem].filter(Boolean).join(" ");
   $("rnote").className = (routeNote && routeNote.warn) || problem ? "warn" : "";
 
+  // crawl
+  const first = n ? route.stops[0].name : "";
+  $("crawlFrom").textContent =
+    n === 0 ? "Add a start to the list first, and a destination unless you tick “Return to start”."
+    : route.roundTrip ? `From ${first} and back, visiting places shown on the map. Search or switch layers off to narrow them.`
+    : n === 1 ? `Starting at ${first}: add a destination to the list, or tick “Return to start” for a loop.`
+    : `From ${first} to ${route.stops[n - 1].name}, visiting places shown on the map. Search or switch layers off to narrow them.`
+      + (n > 2 ? " The stops in between will be replaced." : "");
+  $("crawlH").value = Math.floor(route.crawl.minutes / 60);
+  $("crawlM").value = route.crawl.minutes % 60;
+  $("crawlDwell").value = route.crawl.dwell;
+  $("crawlGo").disabled = !(n >= 2 || (n === 1 && route.roundTrip)) || route.crawl.minutes <= 0;
+  $("crawlGo").textContent = "Plan crawl";
+
   // turn-by-turn
   const steps = $("steps");
   steps.textContent = "";
@@ -882,6 +999,15 @@ $("locate").addEventListener("click", () => {
     () => { setNote("Couldn't get your location. Browsers only share it on https pages or on localhost.", true); renderRoute(); },
     { enableHighAccuracy: true, timeout: 10000 });
 });
+for (const id of ["crawlH", "crawlM", "crawlDwell"]) {
+  $(id).addEventListener("change", () => {
+    const whole = (el, max) => Math.min(Math.max(Math.round(Number($(el).value) || 0), 0), max);
+    route.crawl = { minutes: whole("crawlH", 24) * 60 + whole("crawlM", 59), dwell: whole("crawlDwell", 600) };
+    saveRoute();
+    renderRoute();
+  });
+}
+$("crawlGo").addEventListener("click", planCrawl);
 $("routeThese").addEventListener("click", () => {
   let added = 0;
   for (const id of resultOrder) {

@@ -1,6 +1,7 @@
 /*
  * Routing helpers for viewer.html: stop-order optimisation (travelling
- * salesman), OSRM request/response handling, and formatting.
+ * salesman), crawl planning (most stops within a time budget), OSRM
+ * request/response handling, and formatting.
  *
  * No DOM access and no dependencies, so it also loads in Node for tests:
  *     node --test "tests/*.test.js"
@@ -149,6 +150,150 @@
     return n <= EXACT_LIMIT ? exactOrder(d, roundTrip, fixedEnd) : heuristicOrder(d, roundTrip, fixedEnd);
   }
 
+  // ---------------------------------------------------------------- crawl
+
+  // Travel time of start -> order[0] -> ... -> end (start and end may be the same place).
+  function crawlTravel(d, start, end, order) {
+    let total = 0;
+    let at = start;
+    for (const stop of order) { total += d[at][stop]; at = stop; }
+    return total + d[at][end];
+  }
+
+  // Exact: best travel time for every subset of stops and last stop, then take
+  // the largest subset that fits (the quickest one among equals).
+  function crawlExact(d, start, end, usable, budget, dwell) {
+    const m = usable.length;
+    if (m === 0) return [];
+    const size = 1 << m;
+    const cost = new Float64Array(size * m).fill(Infinity);
+    const prev = new Int8Array(size * m).fill(-1);
+    const count = new Uint8Array(size);
+    for (let mask = 1; mask < size; mask++) count[mask] = count[mask >> 1] + (mask & 1);
+    for (let j = 0; j < m; j++) cost[(1 << j) * m + j] = d[start][usable[j]];
+
+    let best = { mask: 0, last: -1, count: 0, total: Infinity };
+    for (let mask = 1; mask < size; mask++) {
+      for (let j = 0; j < m; j++) {
+        const here = cost[mask * m + j];
+        if (here === Infinity || !(mask & (1 << j))) continue;
+        const spent = here + dwell * count[mask];
+        if (spent > budget) continue;                    // already over; adding stops cannot help
+        const total = spent + d[usable[j]][end];
+        if (total <= budget && (count[mask] > best.count || (count[mask] === best.count && total < best.total))) {
+          best = { mask, last: j, count: count[mask], total };
+        }
+        for (let k = 0; k < m; k++) {
+          if (mask & (1 << k)) continue;
+          const next = mask | (1 << k);
+          const candidate = here + d[usable[j]][usable[k]];
+          if (candidate < cost[next * m + k]) {
+            cost[next * m + k] = candidate;
+            prev[next * m + k] = j;
+          }
+        }
+      }
+    }
+
+    const order = [];
+    for (let mask = best.mask, j = best.last; j !== -1;) {
+      order.push(usable[j]);
+      const before = prev[mask * m + j];
+      mask &= ~(1 << j);
+      j = before;
+    }
+    return order.reverse();
+  }
+
+  // Approximate, for larger sets: keep adding whichever stop costs the least
+  // extra travel, tidy the visiting order, and trade a chosen stop for a
+  // cheaper unchosen one, until none of those makes progress.
+  function crawlHeuristic(d, start, end, usable, budget, dwell) {
+    let order = [];
+    let travel = crawlTravel(d, start, end, order);
+    const left = new Set(usable);
+
+    for (let round = 0; round < 100; round++) {
+      let changed = false;
+
+      for (;;) {
+        let best = null;
+        for (const u of left) {
+          for (let pos = 0; pos <= order.length; pos++) {
+            const a = pos === 0 ? start : order[pos - 1];
+            const b = pos === order.length ? end : order[pos];
+            const delta = d[a][u] + d[u][b] - d[a][b];
+            if (!best || delta < best.delta) best = { u, pos, delta };
+          }
+        }
+        if (!best || travel + best.delta + dwell * (order.length + 1) > budget + 1e-9) break;
+        order.splice(best.pos, 0, best.u);
+        left.delete(best.u);
+        travel += best.delta;
+        changed = true;
+      }
+
+      if (order.length > 1) {
+        const loop = start === end;
+        const nodes = loop ? [start, ...order] : [start, ...order, end];
+        const sub = nodes.map(a => nodes.map(b => d[a][b]));
+        const visit = solveOrder(sub, loop ? { roundTrip: true } : { fixedEnd: true });
+        const tidy = (loop ? visit.slice(1) : visit.slice(1, -1)).map(i => nodes[i]);
+        const t = crawlTravel(d, start, end, tidy);
+        if (t < travel - 1e-9) { order = tidy; travel = t; changed = true; }
+      }
+
+      trade: for (let i = 0; i < order.length; i++) {
+        for (const u of left) {
+          const trial = order.slice();
+          trial[i] = u;
+          const t = crawlTravel(d, start, end, trial);
+          if (t < travel - 1e-9) {
+            left.add(order[i]);
+            left.delete(u);
+            order = trial;
+            travel = t;
+            changed = true;
+            break trade;
+          }
+        }
+      }
+
+      if (!changed) break;
+    }
+    return order;
+  }
+
+  /*
+   * Visit as many candidate stops as fit in a time budget.
+   *   matrix      travel times, matrix[i][j] from i to j, with a zero diagonal
+   *   start, end  indices of the fixed endpoints (the same index for a loop)
+   *   candidates  indices that may be visited
+   *   budget      total time available, in the matrix's unit
+   *   dwell       time spent at each visited stop (not at the endpoints)
+   * Returns { order, travel, total, feasible, exact }. order lists the chosen
+   * candidates in visiting order; total = travel + dwell per stop. feasible is
+   * false when the direct trip alone exceeds the budget. Among plans with the
+   * most stops the quickest wins. The answer is exact while at most EXACT_LIMIT
+   * candidates could fit at all, and a close approximation beyond that.
+   *
+   * Assumes real travel times, where going via a third place is never quicker
+   * than going direct.
+   */
+  function solveCrawl(matrix, { start, end, candidates, budget, dwell = 0, exactLimit = EXACT_LIMIT }) {
+    const d = cleanMatrix(matrix);
+    const direct = d[start][end];
+    if (direct > budget) return { order: [], travel: direct, total: direct, feasible: false, exact: true };
+    const usable = [...new Set(candidates)]
+      .filter(c => c !== start && c !== end && d[start][c] + d[c][end] + dwell <= budget);
+    const exact = usable.length <= exactLimit;
+    const order = exact
+      ? crawlExact(d, start, end, usable, budget, dwell)
+      : crawlHeuristic(d, start, end, usable, budget, dwell);
+    const travel = crawlTravel(d, start, end, order);
+    return { order, travel, total: travel + dwell * order.length, feasible: true, exact };
+  }
+
   // ---------------------------------------------------------------- OSRM
 
   function osrmUrl(base, service, points, query) {
@@ -262,7 +407,7 @@
   }
 
   return {
-    EXACT_LIMIT, haversine, haversineMatrix, pathCost, solveOrder,
+    EXACT_LIMIT, haversine, haversineMatrix, pathCost, solveOrder, solveCrawl,
     routeUrl, tableUrl, parseTable, parseRoute, straightLineRoute, instruction,
     formatDistance, formatDuration,
   };

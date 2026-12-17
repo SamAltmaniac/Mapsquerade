@@ -5,7 +5,8 @@ it that works without Google:
 
 - **Exporter** (`mymaps_export.py`): map link or ID in, GeoJSON and CSV out.
 - **Viewer** (`viewer.html`): layers, popups, text and SQL search, multi-stop
-  routing with stop-order optimisation.
+  routing with stop-order optimisation, and a crawl planner (most stops in a
+  set time).
 - **Scheduled pull**: a GitHub Actions workflow that commits the data to this
   repo, and/or a NixOS module that updates and serves it on your own machine.
 
@@ -75,6 +76,31 @@ one way, back to the start (**Return to start**), or ending at a fixed place
 (**Keep last stop last**), by travel time or distance. Up to 12 stops the
 answer is exact; from 13 to the limit of 25 it is a close approximation.
 **Directions** lists the turns for each leg.
+
+### Crawl
+
+For "as many places as I can fit in an afternoon". In the route panel, open
+**Crawl**:
+
+1. Put the start first in the stop list and the destination last, or just a
+   start with **Return to start** ticked for a loop.
+2. Set the time available and the time to spend at each stop.
+3. **Plan crawl**.
+
+It fills in as many places as fit, in the best order, and reports how the time
+divides between travelling and stops. Stop time is not counted at the start or
+destination. Stops already between the start and destination are replaced.
+
+Candidates are the places currently shown on the map, so narrow them with a
+search (`layer = 'Pubs' AND Rating >= 4`) or the layer switches first. Places
+too far to fit are dropped, and at most the 40 nearest the direct line go to
+the routing server. The plan is exact while 12 or fewer places could fit at
+all and a close approximation beyond that; the note under the buttons says
+which. Travel mode comes from the **Travel** setting, so choose Walk for a walk.
+If no routing server answers, travel times are estimated from straight-line
+distance at a typical pace for the mode, and the note says so.
+
+### Routing servers
 
 Directions and travel times come from an OSRM routing server. By default that
 is the public FOSSGIS service (car, bike, foot), which is for light use and
