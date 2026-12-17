@@ -108,7 +108,7 @@ receives the coordinates of your stops. Alternatives:
 
 - `viewer.html?router=http://localhost:5000` uses your own OSRM server
 - `viewer.html?router=none` contacts no routing server; stops are joined by
-  straight lines and ordered by straight-line distance
+  straight lines, with times estimated from straight-line distance
 
 If the server cannot be reached the viewer falls back to straight lines and
 says so. There is no live traffic.
@@ -121,6 +121,30 @@ as untrusted and shown as text, never as HTML.
 
 The data is re-checked every 5 minutes (`?refresh=SECONDS`) and redrawn only
 when it changed. A failed check keeps the last good copy on screen.
+
+### Hosting options
+
+To change the defaults without editing `viewer.html`, define
+`window.MYMAPS_CONFIG` in a script placed before the page's own script:
+
+```html
+<script>
+window.MYMAPS_CONFIG = {
+  data: "data/map.geojson",   // where the GeoJSON is
+  router: "none",             // an OSRM URL, or "none"
+  mode: "foot",               // travel mode selected at first
+  sqljs: "./",                // your own copy of sql.js instead of the CDN
+  tiles: false,               // or { url, attribution } for another tile server
+  backdrop: { url: "areas.geojson", nameProperty: "name" },
+};
+</script>
+```
+
+All keys are optional. With `tiles: false` no street map is requested, and
+`backdrop` draws a GeoJSON file of areas (suburbs, say) underneath as a plain
+base map. With `router: "none"` travel times are estimated from straight-line
+distance at a typical pace for the chosen mode. Where WebAssembly cannot be
+loaded, the SQL engine falls back to its slower plain-JavaScript build.
 
 ## Keeping the data current
 

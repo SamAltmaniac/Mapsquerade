@@ -19,6 +19,19 @@
                                    (e.g. http://localhost:5000); "none" for
                                    straight-line estimates with no requests
 
+  Hosting options: define window.MYMAPS_CONFIG in a script before this page's
+  own script to change the defaults without editing it. All keys are optional:
+      data      path of the GeoJSON file
+      router    as ?router= above
+      mode      travel mode selected at first: "car", "bike" or "foot"
+      sqljs     folder holding sql-wasm.js, sql-wasm.wasm and sql-asm.js,
+                e.g. "./" to serve them yourself instead of from the CDN
+                (sql-asm.js is the fallback where WebAssembly cannot load)
+      tiles     false for no street map, or { url, attribution } for another
+                tile server
+      backdrop  { url, nameProperty, attribution }: a GeoJSON file of areas
+                drawn underneath as a plain base map (useful with tiles: false)
+
   Search box:
       plain words            match places containing every word, in any field
       a condition            Rating >= 4 AND layer = 'Cafes' ORDER BY name
@@ -132,6 +145,14 @@
   .popup th { text-align: left; font-weight: 600; color: var(--muted); padding: 2px 10px 2px 0; vertical-align: top; white-space: nowrap; }
   .popup td { padding: 2px 0; overflow-wrap: anywhere; }
   .leaflet-control-layers label { font-size: 14px; }
+  /* Leaflet's own icon is an image file next to its stylesheet; inlining one avoids depending on it. */
+  #map .leaflet-control-layers-toggle {
+    background-size: 24px 24px;
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%231c2430' stroke-width='1.8' stroke-linejoin='round'%3E%3Cpath d='M12 3 3 8l9 5 9-5-9-5Z'/%3E%3Cpath d='m3 12 9 5 9-5M3 16l9 5 9-5'/%3E%3C/svg%3E");
+  }
+  #map.plain { background: #cfe1ee; }
+  .area-label { color: #6b7568; font: 500 11px/1.1 system-ui, sans-serif; text-align: center; white-space: nowrap;
+                text-shadow: 0 0 2px #f3f4ef, 0 0 2px #f3f4ef; pointer-events: none; }
   [hidden] { display: none !important; }
 </style>
 </head>
@@ -200,11 +221,11 @@
 "use strict";
 
 const params = new URLSearchParams(location.search);
-const DATA_URL = params.get("data") || "data/map.geojson";
+const CONFIG = window.MYMAPS_CONFIG || {};
+const DATA_URL = params.get("data") || CONFIG.data || "data/map.geojson";
 const REFRESH_SECONDS = Math.max(Number(params.get("refresh")) || 300, 1);
-// SQLite compiled to WebAssembly. To run without the CDN, put sql-wasm.js and
-// sql-wasm.wasm next to this file and set this to "./".
-const SQLJS_BASE = "https://cdn.jsdelivr.net/npm/sql.js@1.17.0/dist/";
+// SQLite compiled to WebAssembly (sql.js). MYMAPS_CONFIG.sqljs points this at your own copy.
+const SQLJS_BASE = CONFIG.sqljs || "https://cdn.jsdelivr.net/npm/sql.js@1.17.0/dist/";
 const MAX_ROWS_SHOWN = 500;
 
 // Used per layer when the data carries no colours (export with --styles to keep the map's own).
@@ -219,10 +240,16 @@ const BASE_COLUMNS = ["id", "layer", "name", "description", "geometry_type", "la
 const $ = id => document.getElementById(id);
 
 const map = L.map("map").setView([0, 0], 2);
-L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", {
-  maxZoom: 19,
-  attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors',
-}).addTo(map);
+if (CONFIG.tiles !== false) {
+  const tiles = CONFIG.tiles || {};
+  L.tileLayer(tiles.url || "https://tile.openstreetmap.org/{z}/{x}/{y}.png", {
+    maxZoom: 19,
+    attribution: tiles.attribution || '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors',
+  }).addTo(map);
+} else {
+  $("map").classList.add("plain");
+}
+if (CONFIG.backdrop) drawBackdrop(CONFIG.backdrop);
 const layerControl = L.control.layers(null, {}, { collapsed: window.innerWidth < 1100 }).addTo(map);
 for (const el of [$("query"), $("dock")]) {
   L.DomEvent.disableClickPropagation(el);
@@ -270,6 +297,38 @@ function add(parent, tag, text) {
 }
 
 // ---------------------------------------------------------------- drawing
+
+// A plain base map from a GeoJSON file of areas, for when street tiles are not available.
+async function drawBackdrop({ url, nameProperty, attribution }) {
+  map.createPane("backdrop");
+  map.getPane("backdrop").style.zIndex = 250;         // above tiles, below everything else
+  map.getPane("backdrop").style.pointerEvents = "none";
+  let areas;
+  try {
+    const res = await fetch(url);
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    areas = await res.json();
+  } catch (err) {
+    return;                                            // the map still works without it
+  }
+  const labels = L.layerGroup();
+  L.geoJSON(areas, {
+    pane: "backdrop", interactive: false, attribution,
+    style: { color: "#c3c9bd", weight: 1, fillColor: "#f3f4ef", fillOpacity: 1 },
+    onEachFeature: (feature, layer) => {
+      const name = nameProperty && feature.properties && feature.properties[nameProperty];
+      if (!name || !layer.getBounds) return;
+      const text = String(name).toLowerCase().replace(/(^|[\s'-])\p{L}/gu, c => c.toUpperCase());
+      L.marker(layer.getBounds().getCenter(), {
+        pane: "backdrop", interactive: false, keyboard: false,
+        icon: L.divIcon({ className: "area-label", html: escapeHtml(text), iconSize: [120, 14] }),
+      }).addTo(labels);
+    },
+  }).addTo(map);
+  const showLabels = () => (map.getZoom() >= 14 ? labels.addTo(map) : labels.remove());
+  map.on("zoomend", showLabels);
+  showLabels();
+}
 
 function styleFor(feature, color) {
   const p = feature.properties || {};
@@ -464,13 +523,25 @@ function sqlQuery(sql) {
   }
 }
 
-new Promise(resolve => {
-  const script = document.createElement("script");
-  script.src = SQLJS_BASE + "sql-wasm.js";
-  script.onload = () => initSqlJs({ locateFile: file => SQLJS_BASE + file }).then(resolve, () => resolve(null));
-  script.onerror = () => resolve(null);
-  document.head.appendChild(script);
-}).then(module => {
+// Load one sql.js build; resolves to the module, or null if it cannot run here.
+function loadSqlJs(file) {
+  return new Promise(resolve => {
+    const script = document.createElement("script");
+    script.src = SQLJS_BASE + file;
+    script.onload = () => {
+      const init = window.initSqlJs;
+      window.initSqlJs = undefined;
+      if (!init) return resolve(null);
+      init({ locateFile: name => SQLJS_BASE + name }).then(resolve, () => resolve(null));
+    };
+    script.onerror = () => resolve(null);
+    setTimeout(() => resolve(null), 20000);          // a blocked download can leave init pending forever
+    document.head.appendChild(script);
+  });
+}
+
+// WebAssembly first; where a host forbids it, the slower plain-JavaScript build.
+loadSqlJs("sql-wasm.js").then(module => module || loadSqlJs("sql-asm.js")).then(module => {
   SQL = module;
   sqlState = module ? "ready" : "failed";
   buildDb();
@@ -535,7 +606,7 @@ function rememberQuery(text) {
   activeQuery = text;
   const url = new URL(location.href);
   if (text) url.searchParams.set("q", text); else url.searchParams.delete("q");
-  history.replaceState(null, "", url);
+  try { history.replaceState(null, "", url); } catch (err) { /* embedded pages may not rewrite their URL */ }
 }
 
 function showError(message) {
@@ -620,20 +691,24 @@ const MAX_CRAWL_CANDIDATES = 40;   // places sent to the routing server for one 
 // Speeds in m/s: "typical" estimates travel time when no routing server answers,
 // "fastest" rules out places that could not fit even in a straight line.
 const PACE = { foot: { typical: 1.3, fastest: 2 }, bike: { typical: 4.2, fastest: 9 }, car: { typical: 11, fastest: 33 } };
+const pace = () => PACE[route.mode] || PACE.car;
+const DETOUR = 1.3;                // roads are about this much longer than the straight line
 // OSRM servers by travel mode. The defaults are the public FOSSGIS servers
-// (fair use only). ?router=URL uses one server for everything; ?router=none
-// sends nothing anywhere and draws straight lines.
-const routerParam = params.get("router");
-const ROUTERS = routerParam === "none" ? {}
-  : routerParam ? { custom: { label: "Route", url: routerParam } }
+// (fair use only). A router setting of a URL uses that one server for
+// everything; "none" sends nothing anywhere: stops are joined by straight
+// lines and times are estimated from the travel mode's typical pace.
+const routerSetting = params.get("router") || CONFIG.router || "";
+const MODES = routerSetting && routerSetting !== "none" ? { custom: "By road" } : { car: "Drive", bike: "Cycle", foot: "Walk" };
+const ROUTERS = routerSetting === "none" ? {}
+  : routerSetting ? { custom: routerSetting }
   : {
-      car: { label: "Drive", url: "https://routing.openstreetmap.de/routed-car" },
-      bike: { label: "Cycle", url: "https://routing.openstreetmap.de/routed-bike" },
-      foot: { label: "Walk", url: "https://routing.openstreetmap.de/routed-foot" },
+      car: "https://routing.openstreetmap.de/routed-car",
+      bike: "https://routing.openstreetmap.de/routed-bike",
+      foot: "https://routing.openstreetmap.de/routed-foot",
     };
 
 // Stops are stored by coordinate, not place id, so they survive data refreshes.
-const route = { stops: [], mode: Object.keys(ROUTERS)[0] || "", metric: "duration", roundTrip: false, fixedEnd: false,
+const route = { stops: [], mode: MODES[CONFIG.mode] ? CONFIG.mode : Object.keys(MODES)[0], metric: "duration", roundTrip: false, fixedEnd: false,
                 crawl: { minutes: 180, dwell: 20 } };
 try {
   const saved = JSON.parse(localStorage.getItem("mymaps-route") || "{}");
@@ -641,7 +716,7 @@ try {
     route.stops = saved.stops.filter(s => s && Number.isFinite(s.lat) && Number.isFinite(s.lng)).slice(0, MAX_STOPS)
       .map(s => ({ name: String(s.name || "Stop"), lat: s.lat, lng: s.lng }));
   }
-  if (ROUTERS[saved.mode]) route.mode = saved.mode;
+  if (MODES[saved.mode]) route.mode = saved.mode;
   if (saved.metric === "distance") route.metric = "distance";
   route.roundTrip = Boolean(saved.roundTrip);
   route.fixedEnd = Boolean(saved.fixedEnd);
@@ -752,12 +827,12 @@ async function computeRoute(fit = false) {
     const router = ROUTERS[route.mode];
     if (router) {
       try {
-        result = Routing.parseRoute(await fetchJson(Routing.routeUrl(router.url, points)));
+        result = Routing.parseRoute(await fetchJson(Routing.routeUrl(router, points)));
       } catch (err) {
-        problem = `No directions (${err.message}), so stops are joined by straight lines.`;
+        problem = `No directions (${err.message}), so stops are joined by straight lines and times are estimates.`;
       }
     }
-    if (!result) result = { ...Routing.straightLineRoute(points), estimate: true };
+    if (!result) result = { ...Routing.straightLineRoute(points, pace().typical / DETOUR), estimate: true };
   }
   if (seq !== routeSeq) return;        // the stops changed while we were waiting
   routeResult = result;
@@ -776,7 +851,7 @@ async function optimise() {
   const router = ROUTERS[route.mode];
   if (router) {
     try {
-      const table = Routing.parseTable(await fetchJson(Routing.tableUrl(router.url, route.stops)), n);
+      const table = Routing.parseTable(await fetchJson(Routing.tableUrl(router, route.stops)), n);
       if (route.metric === "distance" && table.distances) {
         matrix = table.distances; basis = "distance";
       } else {
@@ -820,13 +895,13 @@ async function planCrawl() {
   const end = loop ? start : route.stops[route.stops.length - 1];
   const budget = route.crawl.minutes * 60;
   const dwell = route.crawl.dwell * 60;
-  const pace = PACE[route.mode] || PACE.car;
+  const speed = pace();
   const same = (a, b) => Math.abs(a.lat - b.lat) < 1e-6 && Math.abs(a.lng - b.lng) < 1e-6;
   const via = p => Routing.haversine(start, p) + Routing.haversine(p, end);
 
   // Drop places that could not fit even in a straight line, then keep those nearest the direct line.
   const possible = placesShown()
-    .filter(p => !same(p, start) && !same(p, end) && via(p) / pace.fastest + dwell <= budget)
+    .filter(p => !same(p, start) && !same(p, end) && via(p) / speed.fastest + dwell <= budget)
     .sort((a, b) => via(a) - via(b));
   const pool = possible.slice(0, MAX_CRAWL_CANDIDATES);
   const points = loop ? [start, ...pool] : [start, ...pool, end];
@@ -838,11 +913,11 @@ async function planCrawl() {
   const router = ROUTERS[route.mode];
   if (router && points.length >= 2) {
     try {
-      matrix = Routing.parseTable(await fetchJson(Routing.tableUrl(router.url, points)), points.length).durations;
+      matrix = Routing.parseTable(await fetchJson(Routing.tableUrl(router, points)), points.length).durations;
     } catch (err) { /* estimate below */ }
   }
   const estimated = !matrix;
-  if (estimated) matrix = Routing.haversineMatrix(points).map(row => row.map(metres => (metres * 1.3) / pace.typical));
+  if (estimated) matrix = Routing.haversineMatrix(points).map(row => row.map(metres => (metres * DETOUR) / speed.typical));
   if (route.stops[0] !== start || route.roundTrip !== loop || (!loop && route.stops[route.stops.length - 1] !== end)) {
     renderRoute();                   // the list was edited while we waited; this plan is stale
     return;
@@ -852,7 +927,8 @@ async function planCrawl() {
     start: 0, end: loop ? 0 : points.length - 1, candidates: pool.map((_, i) => i + 1), budget, dwell,
   });
   const time = Routing.formatDuration;
-  const caveat = estimated ? " Travel times are estimates from straight-line distances, as no routing server answered." : "";
+  const caveat = !estimated ? "" : router ? " Travel times are estimates from straight-line distances, as no routing server answered."
+    : " Travel times are estimates from straight-line distances.";
   if (!plan.feasible) {
     setNote(`Getting from ${start.name} to ${end.name} takes about ${time(plan.travel)}, more than the ${time(budget)} available.${caveat}`, true);
     renderRoute();
@@ -896,7 +972,7 @@ function renderRoute() {
   title.textContent = "Route";
   if (routeResult) {
     const parts = [Routing.formatDistance(routeResult.distance), Routing.formatDuration(routeResult.duration)].filter(Boolean);
-    add(title, "small", ` · ${parts.join(" · ")}${routeResult.estimate ? " in straight lines" : ""}`);
+    add(title, "small", routeResult.estimate ? ` · about ${parts[1]} · ${parts[0]} in straight lines` : ` · ${parts.join(" · ")}`);
   } else if (n >= 2) {
     add(title, "small", " · finding the way…");
   }
@@ -904,7 +980,7 @@ function renderRoute() {
   // options
   const mode = $("mode");
   if (!mode.options.length) {
-    for (const [key, r] of Object.entries(ROUTERS)) mode.add(new Option(r.label.toLowerCase() === "route" ? "by road" : r.label, key));
+    for (const [key, label] of Object.entries(MODES)) mode.add(new Option(label, key));
     $("modeWrap").hidden = mode.options.length < 2;
   }
   mode.value = route.mode;

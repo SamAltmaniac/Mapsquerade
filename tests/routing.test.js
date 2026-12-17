@@ -194,6 +194,9 @@ test("straightLineRoute", () => {
   assert.ok(Math.abs(route.distance - (R.haversine(pts[0], pts[1]) + R.haversine(pts[1], pts[2]))) < 1e-6);
   assert.deepEqual(route.line[2], [1, 1]);
   assert.equal(R.straightLineRoute([pts[0]]).distance, 0);
+  const timed = R.straightLineRoute(pts, 2);
+  assert.ok(Math.abs(timed.duration - timed.distance / 2) < 1e-6);
+  assert.ok(Math.abs(timed.legs[0].duration - timed.legs[0].distance / 2) < 1e-6);
 });
 
 test("formatting", () => {

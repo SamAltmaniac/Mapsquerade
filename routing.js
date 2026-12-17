@@ -375,18 +375,17 @@
     };
   }
 
-  // Same shape as parseRoute, for when no routing server is available.
-  function straightLineRoute(points) {
+  // Same shape as parseRoute, for when no routing server is available. With a
+  // speed (metres per second along the straight line) durations are estimated.
+  function straightLineRoute(points, speed) {
+    const time = metres => (speed > 0 ? metres / speed : null);
     const legs = [];
     for (let i = 0; i + 1 < points.length; i++) {
-      legs.push({ distance: haversine(points[i], points[i + 1]), duration: null, steps: [] });
+      const distance = haversine(points[i], points[i + 1]);
+      legs.push({ distance, duration: time(distance), steps: [] });
     }
-    return {
-      line: points.map(p => [p.lat, p.lng]),
-      distance: legs.reduce((sum, leg) => sum + leg.distance, 0),
-      duration: null,
-      legs,
-    };
+    const distance = legs.reduce((sum, leg) => sum + leg.distance, 0);
+    return { line: points.map(p => [p.lat, p.lng]), distance, duration: time(distance), legs };
   }
 
   // ---------------------------------------------------------------- formatting
