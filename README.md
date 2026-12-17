@@ -20,6 +20,7 @@ data/                       map.geojson and map.csv, written by the exporter
 data/overlay.geojson        your own places; no pull ever writes this
 tests/                      exporter and routing tests
 .github/workflows/pull.yml  scheduled pull + commit
+.github/workflows/pages.yml publishes the viewer to GitHub Pages
 .github/workflows/test.yml  tests on push
 flake.nix, nix/             package and NixOS module
 ```
@@ -248,6 +249,32 @@ when you add places.
 Things to know: scheduled runs can start late; GitHub disables schedules in
 public repositories after 60 days without repository activity; a private
 repository uses Actions minutes (hourly is roughly 720 a month).
+
+### On your phone (GitHub Pages)
+
+`.github/workflows/pages.yml` publishes the viewer and the map data as a
+website at `https://OWNER.github.io/REPO/`, so it opens on a phone anywhere.
+It is off until you opt in:
+
+1. Settings > Pages > Build and deployment > Source: **GitHub Actions**.
+2. Add the repository variable `PUBLISH_PAGES` with the value `true`.
+3. Actions > Publish viewer > Run workflow.
+
+After that it republishes on every push, and whenever the scheduled pull
+commits new data. Because the site is served over https, **Start from my
+location** works there.
+
+A Pages site is public: anyone who has the address can open it. So:
+
+- Your personal maps are left out of the site unless you also set the
+  variable `PUBLISH_PERSONAL_MAPS` to `true`. Leaving them out of the site
+  does not hide them if the repository itself is public.
+- Places you add on the phone are stored in that phone's browser and are not
+  uploaded anywhere. They show on that phone only, until you export them.
+- On GitHub's free plan, Pages is only offered for public repositories.
+
+If the map should stay private, serve it from your own machine instead (the
+NixOS module below) and reach it over a private network such as a VPN.
 
 ### NixOS
 

@@ -1,0 +1,50 @@
+name: Publish viewer
+
+# Puts the viewer and the map data on GitHub Pages, so it can be opened on a
+# phone. Opt in with two settings:
+#   Settings > Pages > Build and deployment > Source: GitHub Actions
+#   repository variable PUBLISH_PAGES = true
+#
+# A Pages site is public. Your personal maps are left out of it unless you
+# also set the repository variable PUBLISH_PERSONAL_MAPS = true.
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+  workflow_call: # the pull workflow calls this after committing new data
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    if: vars.PUBLISH_PAGES == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.ref }} # the branch as it is now, including data committed a moment ago
+
+      - name: Assemble the site
+        env:
+          PUBLISH_PERSONAL_MAPS: ${{ vars.PUBLISH_PERSONAL_MAPS }}
+        run: python3 .github/assemble_site.py _site
+
+      - uses: actions/upload-pages-artifact@v4
+        with:
+          path: _site
+
+      - name: Deploy
+        id: deployment
+        uses: actions/deploy-pages@v4

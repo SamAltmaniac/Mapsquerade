@@ -16,6 +16,7 @@ stdenvNoCC.mkDerivation {
       ../viewer.html
       ../routing.js
       ../tests
+      ../.github/assemble_site.py
     ];
   };
 

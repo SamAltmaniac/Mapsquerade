@@ -24,6 +24,8 @@ jobs:
   pull:
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    outputs:
+      changed: ${{ steps.commit.outputs.changed }}
     steps:
       - uses: actions/checkout@v6
 
@@ -45,12 +47,14 @@ jobs:
           fi
 
       - name: Commit if the data changed
+        id: commit
         run: |
           git add -- data ':(exclude)data/overlay.geojson'
           if git diff --cached --quiet; then
             echo "Map data unchanged; nothing to commit."
             exit 0
           fi
+          echo "changed=true" >> "$GITHUB_OUTPUT"
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git commit --quiet -m "Update map data"
@@ -61,3 +65,15 @@ jobs:
         run: |
           echo "::error::At least one map could not be pulled; see the export step."
           exit 1
+
+  # A push made by a workflow does not start other workflows, so the site is
+  # republished from here when the data changed. It does nothing unless the
+  # PUBLISH_PAGES variable is set (see pages.yml).
+  publish:
+    needs: pull
+    if: ${{ always() && needs.pull.outputs.changed == 'true' }}
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    uses: ./.github/workflows/pages.yml
