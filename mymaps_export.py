@@ -3,11 +3,18 @@
 
     mymaps_export.py SOURCE [-o BASENAME] [-f geojson|csv|both]
                      [--plain-text] [--styles] [--bom] [--timeout SECONDS]
+    mymaps_export.py NAME=SOURCE NAME=SOURCE ... [-o FOLDER] [...]
 
 SOURCE is one of:
   * a My Maps URL (viewer / edit / embed), or any link that redirects to one
   * a bare map ID (the value of the "mid" parameter)
   * a local .kml or .kmz file
+
+With several named sources each map is written to FOLDER/NAME.geojson, and
+FOLDER/sources.json lists them so the viewer shows them together.
+
+Nothing here ever writes overlay.geojson: that file holds places you add
+yourself, and it survives every pull.
 
 Standard library only.
 """
@@ -531,10 +538,92 @@ def slugify(name: str) -> str:
     return re.sub(r"[^\w.-]+", "_", name).strip("_.")
 
 
+LABEL_RE = re.compile(r"([A-Za-z0-9][A-Za-z0-9_-]*)=(.+)", re.S)
+RESERVED_LABELS = ("overlay", "sources")     # data/overlay.geojson is yours; sources.json is the list of maps
+
+
+def split_label(arg: str) -> tuple[str | None, str]:
+    """'cafes=MAP_ID' -> ('cafes', 'MAP_ID'); a plain source has no label."""
+    m = LABEL_RE.fullmatch(arg)
+    return (m[1], m[2]) if m else (None, arg)
+
+
+def export_one(source: str, base: str | None, args: argparse.Namespace) -> tuple[str, str]:
+    """Export one map; `base` is the output path without extension. Returns (map name, base used)."""
+    data, fallback_name = load_source(source, args.timeout)
+    features, map_name = parse_kml_to_features(data, plain_text=args.plain_text, styles=args.styles)
+    if not features:
+        raise ExportError("The map contains no placemarks.")
+
+    base = base or slugify(map_name) or slugify(fallback_name) or "map"
+    results = []
+    if args.format in ("geojson", "both"):
+        changed = export_geojson(features, f"{base}.geojson", map_name)
+        results.append(f"{base}.geojson ({'updated' if changed else 'unchanged'})")
+    if args.format in ("csv", "both"):
+        changed = export_csv(features, f"{base}.csv", bom=args.bom)
+        results.append(f"{base}.csv ({'updated' if changed else 'unchanged'})")
+
+    layers = Counter(f["properties"]["layer"] or "(no layer)" for f in features)
+    kinds = Counter(f["geometry"]["type"] if f["geometry"] else "no geometry" for f in features)
+    print(f"{map_name or base}: {len(features)} features", file=sys.stderr)
+    print("  layers:     " + ", ".join(f"{k} ({v})" for k, v in layers.items()), file=sys.stderr)
+    print("  geometries: " + ", ".join(f"{k} ({v})" for k, v in kinds.items()), file=sys.stderr)
+    print("  files:      " + ", ".join(results), file=sys.stderr)
+    return map_name, base
+
+
+def export_collection(labelled: list[tuple[str | None, str]], args: argparse.Namespace) -> int:
+    """Export several named maps into one folder, with a sources.json listing them for the viewer.
+
+    A map that fails keeps its previous file and its place in the list; the others still update.
+    """
+    labels = [label for label, _ in labelled]
+    if None in labels:
+        raise ExportError("With several maps, give each a short name: cafes=MAP_ID rides=MAP_ID")
+    for label in labels:
+        if label.lower() in RESERVED_LABELS:
+            raise ExportError(f"'{label}' cannot be used as a map name (reserved: {', '.join(RESERVED_LABELS)}).")
+    if len({label.lower() for label in labels}) != len(labels):
+        raise ExportError("Each map needs a different name.")
+
+    folder = Path(args.output or "data")
+    manifest_path = folder / "sources.json"
+    try:
+        previous = {s["label"]: s for s in json.loads(manifest_path.read_text(encoding="utf-8"))["sources"]}
+    except (OSError, ValueError, KeyError, TypeError):
+        previous = {}
+
+    sources, failed = [], 0
+    for label, source in labelled:
+        try:
+            map_name, _ = export_one(source, str(folder / label), args)
+            sources.append({"file": f"{label}.geojson", "label": label, "name": map_name or label})
+        except ExportError as e:
+            failed += 1
+            print(f"error: {label}: {e}", file=sys.stderr)
+            if (folder / f"{label}.geojson").is_file():      # keep serving the last good copy
+                sources.append({"file": f"{label}.geojson", "label": label,
+                                "name": previous.get(label, {}).get("name", label)})
+
+    if args.format in ("geojson", "both") and sources:
+        text = json.dumps({"sources": sources}, indent=2, ensure_ascii=False) + "\n"
+        changed = write_if_changed(manifest_path, text.encode("utf-8"))
+        print(f"{manifest_path} ({'updated' if changed else 'unchanged'}): {len(sources)} map(s)", file=sys.stderr)
+    return 1 if failed else 0
+
+
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="Export a public Google My Maps map to GeoJSON and/or CSV.")
-    ap.add_argument("source", help="My Maps URL, bare map ID, or local .kml/.kmz file")
-    ap.add_argument("-o", "--output", help="output path without extension (default: the map's name)")
+    ap = argparse.ArgumentParser(
+        description="Export public Google My Maps maps to GeoJSON and/or CSV.",
+        epilog="One map: mymaps_export.py MAP -o data/map. "
+               "Several: mymaps_export.py cafes=MAP rides=MAP -o data, which writes data/cafes.geojson, "
+               "data/rides.geojson and data/sources.json for the viewer.")
+    ap.add_argument("source", nargs="+",
+                    help="My Maps URL, bare map ID, or local .kml/.kmz file; prefix with NAME= when giving several")
+    ap.add_argument("-o", "--output",
+                    help="one map: output path without extension (default: the map's name); "
+                         "several: the folder to write into (default: data)")
     ap.add_argument("-f", "--format", choices=("geojson", "csv", "both"), default="both")
     ap.add_argument("--plain-text", action="store_true", help="convert HTML descriptions to plain text")
     ap.add_argument("--styles", action="store_true",
@@ -544,31 +633,15 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
 
     logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s", stream=sys.stderr)
+    labelled = [split_label(arg) for arg in args.source]
     try:
-        data, fallback_name = load_source(args.source, args.timeout)
-        features, map_name = parse_kml_to_features(data, plain_text=args.plain_text, styles=args.styles)
-        if not features:
-            raise ExportError("The map contains no placemarks.")
-
-        base = args.output or slugify(map_name) or slugify(fallback_name) or "map"
-        results = []
-        if args.format in ("geojson", "both"):
-            changed = export_geojson(features, f"{base}.geojson", map_name)
-            results.append(f"{base}.geojson ({'updated' if changed else 'unchanged'})")
-        if args.format in ("csv", "both"):
-            changed = export_csv(features, f"{base}.csv", bom=args.bom)
-            results.append(f"{base}.csv ({'updated' if changed else 'unchanged'})")
+        if len(labelled) == 1 and labelled[0][0] is None:
+            export_one(labelled[0][1], args.output, args)
+            return 0
+        return export_collection(labelled, args)
     except ExportError as e:
         print(f"error: {e}", file=sys.stderr)
         return 1
-
-    layers = Counter(f["properties"]["layer"] or "(no layer)" for f in features)
-    kinds = Counter(f["geometry"]["type"] if f["geometry"] else "no geometry" for f in features)
-    print(f"{map_name or base}: {len(features)} features", file=sys.stderr)
-    print("  layers:     " + ", ".join(f"{k} ({v})" for k, v in layers.items()), file=sys.stderr)
-    print("  geometries: " + ", ".join(f"{k} ({v})" for k, v in kinds.items()), file=sys.stderr)
-    print("  files:      " + ", ".join(results), file=sys.stderr)
-    return 0
 
 
 if __name__ == "__main__":

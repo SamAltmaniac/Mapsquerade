@@ -7,6 +7,9 @@ it that works without Google:
 - **Viewer** (`viewer.html`): layers, popups, text and SQL search, multi-stop
   routing with stop-order optimisation, and a crawl planner (most stops in a
   set time).
+- **Your own places**: an overlay kept in its own file, shown on top of the
+  public data and never touched by a pull. Several public maps can be shown
+  together.
 - **Scheduled pull**: a GitHub Actions workflow that commits the data to this
   repo, and/or a NixOS module that updates and serves it on your own machine.
 
@@ -14,6 +17,7 @@ it that works without Google:
 mymaps_export.py            exporter (Python 3, standard library only)
 viewer.html, routing.js     viewer (static files, no build step)
 data/                       map.geojson and map.csv, written by the exporter
+data/overlay.geojson        your own places; no pull ever writes this
 tests/                      exporter and routing tests
 .github/workflows/pull.yml  scheduled pull + commit
 .github/workflows/test.yml  tests on push
@@ -49,8 +53,9 @@ Type in the box at the top and press Enter.
 | `SELECT layer, count(*) FROM places GROUP BY layer` | Any full query; it filters the map if it returns `id` |
 
 SQL is SQLite, running in the browser. There is one table, `places`, with
-`id`, `layer`, `name`, `description`, `geometry_type`, `latitude`, `longitude`
-and one column per custom field in the map. **Fields** lists the columns; tap
+`id`, `layer`, `name`, `description`, `geometry_type`, `latitude`, `longitude`,
+`source` and one column per custom field in the map. `source` is the map a
+place came from (`map` for a single map), or `overlay` for your own places. **Fields** lists the columns; tap
 one to insert it (names with spaces need double quotes, which it adds).
 
 - Plain numbers are stored as numbers, so `Rating >= 4` compares numerically.
@@ -61,6 +66,48 @@ one to insert it (names with spaces need double quotes, which it adds).
 - For lines and areas, `latitude`/`longitude` are the centre of the bounding box.
 - The table is read-only and is rebuilt on every data refresh. The current
   search stays applied across refreshes and is kept in the page URL (`?q=`).
+
+### Your own places (the overlay)
+
+Places you add are kept apart from the public map's data, in
+`data/overlay.geojson`. The exporter refuses to write that file, so a refresh
+of the public data can add, move or remove its places without ever affecting
+yours. The viewer merges the two each time it loads: your places get a dark
+ring, appear in search and SQL with `source = 'overlay'`, and can be routed
+and crawled like any other.
+
+To add one, open **My places**, then long-press the map or use **Add a
+place**. Drag the pin, give it a name, a layer (an existing one such as
+`Pubs`, or the default `My places`) and any other fields as `Field: value`
+lines. Places saved this way can be edited or deleted from their popup.
+
+A static page cannot write files, so new places are first stored in the
+browser, on that device only. To make them permanent and visible everywhere:
+
+1. **Download overlay file** (or **Copy overlay**). It holds everything in the
+   current overlay file plus the places on this device.
+2. Save it as `data/overlay.geojson` and commit it.
+3. When the viewer next finds those places in the file, it drops the device's
+   copies.
+
+The file is ordinary GeoJSON with one feature per line, so it can also be
+edited by hand: each feature needs a `geometry` and a `properties.name`;
+`layer`, `description` and any other properties are optional. An overlay only
+adds places. It cannot hide or change a place on the public map.
+
+### Several maps
+
+```sh
+python3 mymaps_export.py cafes=MAP_ID rides=MAP_ID -o data --styles
+```
+
+writes `data/cafes.geojson`, `data/rides.geojson` and `data/sources.json`, the
+list the viewer reads to show them together. Each place's `source` is the name
+you gave its map, so `source = 'rides'` filters to one map. Layers with the
+same name in different maps are shown as one layer. If one map fails to pull,
+the others still update, its last good copy stays, and the command exits
+non-zero. With a single unnamed map nothing changes: `-o data/map` as before.
+Delete `data/sources.json` if you go back from several maps to one.
 
 ### Routing
 
@@ -130,7 +177,8 @@ To change the defaults without editing `viewer.html`, define
 ```html
 <script>
 window.MYMAPS_CONFIG = {
-  data: "data/map.geojson",   // where the GeoJSON is
+  data: "data/map.geojson",   // where the GeoJSON is; an array for several maps
+  overlay: "data/overlay.geojson",   // your own places, or false
   router: "none",             // an OSRM URL, or "none"
   mode: "foot",               // travel mode selected at first
   sqljs: "./",                // your own copy of sql.js instead of the CDN
@@ -159,9 +207,13 @@ commits only when something changed, so `git log -p data/` is the map's
 change history.
 
 1. In the repository: Settings > Secrets and variables > Actions > Variables,
-   add `MAP_ID`.
+   add `MAP_ID`: one map ID, or for several maps `name=ID` pairs separated by
+   spaces or new lines.
 2. Settings > Actions > General > Workflow permissions: allow read and write.
 3. Actions > Pull map data > Run workflow, to do the first pull.
+
+The workflow never commits `data/overlay.geojson`; you commit that yourself
+when you add places.
 
 Things to know: scheduled runs can start late; GitHub disables schedules in
 public repositories after 60 days without repository activity; a private
@@ -180,16 +232,19 @@ repository uses Actions minutes (hourly is roughly 720 a month).
     enable = true;
     # Either follow the repository that the workflow above keeps current ...
     repoUrl = "https://github.com/OWNER/REPO.git";
-    # ... or pull from Google on this machine instead:
+    # ... or pull from Google on this machine instead, one map or several:
     # mapId = "YOUR_MAP_ID";
+    # maps = { cafes = "MAP_ID"; rides = "MAP_ID"; };
+    # overlayFile = ./my-places.geojson;   # your own places, when pulling from Google
   };
 }
 ```
 
 This serves the viewer at <http://localhost:8080/> and updates the data
 hourly. Options: `interval`, `port`, `listenAddress`, `openFirewall`,
-`branch`, `dataFile`, `exportArgs`, `package` (see `nix/module.nix`).
-`repoUrl` must be readable without credentials. State lives in
+`branch`, `dataDir`, `exportArgs`, `package` (see `nix/module.nix`).
+`repoUrl` must be readable without credentials, and with it the overlay is the
+repository's `data/overlay.geojson`. State lives in
 `/var/lib/mymaps-mirror`; `systemctl start mymaps-mirror-pull` updates now.
 
 There is no `flake.lock` yet: run `nix flake lock` once and commit it.

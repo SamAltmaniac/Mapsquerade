@@ -367,5 +367,99 @@ class Cli(unittest.TestCase):
             self.assertFalse((Path(d) / "map.geojson").exists())
 
 
+class SeveralMaps(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+        d = Path(self.dir.name)
+        self.cafes, self.rides, self.out = d / "cafes.kml", d / "rides.kml", d / "data"
+        self.cafes.write_bytes(kml(MYMAPS_LIKE))
+        self.rides.write_bytes(kml("<Placemark><name>Loop</name><LineString><coordinates>1,1 2,2</coordinates></LineString></Placemark>")
+                               .replace(b"Test map", b"Weekend rides"))
+
+    def run_main(self, *args):
+        err = io.StringIO()
+        with mock.patch("sys.stderr", err):
+            code = m.main([*args, "-o", str(self.out), "-f", "geojson"])
+        return code, err.getvalue()
+
+    def manifest(self):
+        return json.loads((self.out / "sources.json").read_text())["sources"]
+
+    def test_split_label(self):
+        self.assertEqual(m.split_label("cafes=1AbC_dEf"), ("cafes", "1AbC_dEf"))
+        self.assertEqual(m.split_label("1AbC_dEf"), (None, "1AbC_dEf"))
+        url = "https://www.google.com/maps/d/viewer?mid=1AbC&ll=1,2"
+        self.assertEqual(m.split_label(url), (None, url))                  # the = in a link is not a name
+        self.assertEqual(m.split_label("rides=" + url), ("rides", url))
+
+    def test_named_maps_are_written_with_a_manifest(self):
+        code, _ = self.run_main(f"cafes={self.cafes}", f"rides={self.rides}")
+        self.assertEqual(code, 0)
+        self.assertEqual(len(json.loads((self.out / "cafes.geojson").read_text())["features"]), 3)
+        self.assertEqual(len(json.loads((self.out / "rides.geojson").read_text())["features"]), 1)
+        self.assertEqual(self.manifest(), [
+            {"file": "cafes.geojson", "label": "cafes", "name": "Test map"},
+            {"file": "rides.geojson", "label": "rides", "name": "Weekend rides"},
+        ])
+        stamp = (self.out / "sources.json").stat().st_mtime_ns
+        self.run_main(f"cafes={self.cafes}", f"rides={self.rides}")
+        self.assertEqual((self.out / "sources.json").stat().st_mtime_ns, stamp)    # unchanged, so untouched
+
+    def test_one_failing_map_keeps_its_last_copy_and_the_rest_update(self):
+        self.run_main(f"cafes={self.cafes}", f"rides={self.rides}")
+        before = (self.out / "rides.geojson").read_text()
+        self.rides.write_bytes(b"<html>Sign in</html>")
+        self.cafes.write_bytes(kml("<Placemark><name>Only one now</name><Point><coordinates>1,1</coordinates></Point></Placemark>"))
+        code, err = self.run_main(f"cafes={self.cafes}", f"rides={self.rides}")
+        self.assertEqual(code, 1)
+        self.assertIn("error: rides:", err)
+        self.assertEqual((self.out / "rides.geojson").read_text(), before)
+        self.assertEqual(len(json.loads((self.out / "cafes.geojson").read_text())["features"]), 1)
+        self.assertEqual([s["name"] for s in self.manifest()], ["Test map", "Weekend rides"])
+
+    def test_a_map_that_has_never_worked_is_left_out(self):
+        self.rides.write_bytes(b"<html>Sign in</html>")
+        code, _ = self.run_main(f"cafes={self.cafes}", f"rides={self.rides}")
+        self.assertEqual(code, 1)
+        self.assertEqual([s["label"] for s in self.manifest()], ["cafes"])
+
+    def test_names_are_required_unique_and_not_reserved(self):
+        for args, message in (
+            ((str(self.cafes), f"rides={self.rides}"), "give each a short name"),
+            ((f"a={self.cafes}", f"A={self.rides}"), "different name"),
+            ((f"overlay={self.cafes}", f"rides={self.rides}"), "cannot be used"),
+        ):
+            code, err = self.run_main(*args)
+            self.assertEqual(code, 1)
+            self.assertIn(message, err)
+            self.assertFalse(self.out.exists())
+
+    def test_one_named_map_also_gets_a_manifest(self):
+        code, _ = self.run_main(f"cafes={self.cafes}")
+        self.assertEqual(code, 0)
+        self.assertEqual([s["file"] for s in self.manifest()], ["cafes.geojson"])
+
+
+class Overlay(unittest.TestCase):
+    def test_no_pull_ever_touches_the_overlay(self):
+        with tempfile.TemporaryDirectory() as d:
+            data = Path(d) / "data"
+            data.mkdir()
+            overlay = data / "overlay.geojson"
+            overlay.write_text('{"type": "FeatureCollection", "features": [{"mine": true}]}')
+            before = (overlay.read_bytes(), overlay.stat().st_mtime_ns)
+            src = Path(d) / "in.kml"
+            src.write_bytes(kml(MYMAPS_LIKE))
+            with mock.patch("sys.stderr", io.StringIO()):
+                self.assertEqual(m.main([str(src), "-o", str(data / "map")]), 0)                      # one map
+                self.assertEqual(m.main([f"cafes={src}", f"rides={src}", "-o", str(data)]), 0)       # several
+                self.assertEqual(m.main([f"overlay={src}", f"rides={src}", "-o", str(data)]), 1)     # refused
+            self.assertEqual((overlay.read_bytes(), overlay.stat().st_mtime_ns), before)
+            self.assertEqual(sorted(p.name for p in data.iterdir()),
+                             ["cafes.csv", "cafes.geojson", "map.csv", "map.geojson", "overlay.geojson",
+                              "rides.csv", "rides.geojson", "sources.json"])
+
+
 if __name__ == "__main__":
     unittest.main()

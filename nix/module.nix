@@ -2,9 +2,13 @@
 # serve the viewer for it.
 #
 # The data comes from exactly one of:
-#   mapId    pull straight from Google on this machine
+#   mapId    pull one map straight from Google on this machine
+#   maps     pull several maps, shown together
 #   repoUrl  follow a git repository whose data/ directory is kept current by
 #            the "Pull map data" GitHub Actions workflow in this repo
+#
+# Your own places (the overlay) are never written by a pull: with repoUrl they
+# come from data/overlay.geojson in the repository, otherwise from overlayFile.
 {
   config,
   lib,
@@ -16,6 +20,7 @@ let
   cfg = config.services.mymaps-mirror;
   stateDir = "/var/lib/mymaps-mirror";
   fromGit = cfg.repoUrl != null;
+  several = cfg.maps != { };
 
   common = {
     User = "mymaps-mirror";
@@ -50,7 +55,31 @@ in
       example = "1AbC_dEfGhIjKlMnOpQrStUvWxYz";
       description = ''
         ID of the map (the `mid=` value in its link) to pull directly from
-        Google. Set this or {option}`repoUrl`, not both.
+        Google. Set exactly one of this, {option}`maps` and {option}`repoUrl`.
+      '';
+    };
+
+    maps = lib.mkOption {
+      type = lib.types.attrsOf lib.types.str;
+      default = { };
+      example = {
+        cafes = "1AbC_dEfGhIjKlMnOpQrStUvWxYz";
+        rides = "1ZyX_wVuTsRqPoNmLkJiHgFeDcBa";
+      };
+      description = ''
+        Several maps to pull from Google and show together, as short name to
+        map ID. Each place records the name of the map it came from.
+      '';
+    };
+
+    overlayFile = lib.mkOption {
+      type = lib.types.nullOr lib.types.path;
+      default = null;
+      example = lib.literalExpression "./my-places.geojson";
+      description = ''
+        A GeoJSON file of your own places to show on top of the map data when
+        pulling from Google. With {option}`repoUrl` the overlay is the
+        repository's {file}`data/overlay.geojson` instead.
       '';
     };
 
@@ -60,8 +89,8 @@ in
       example = "https://github.com/example/mymaps-mirror.git";
       description = ''
         Git repository to take the data from instead of asking Google: the one
-        whose scheduled GitHub Actions workflow commits {file}`data/map.geojson`.
-        It must be readable without credentials. Set this or {option}`mapId`.
+        whose scheduled GitHub Actions workflow commits the map data.
+        It must be readable without credentials.
       '';
     };
 
@@ -71,10 +100,10 @@ in
       description = "Branch of {option}`repoUrl` to follow.";
     };
 
-    dataFile = lib.mkOption {
+    dataDir = lib.mkOption {
       type = lib.types.str;
-      default = "data/map.geojson";
-      description = "Path of the GeoJSON file inside {option}`repoUrl`.";
+      default = "data";
+      description = "Folder inside {option}`repoUrl` that holds the map data and overlay.";
     };
 
     interval = lib.mkOption {
@@ -117,8 +146,8 @@ in
   config = lib.mkIf cfg.enable {
     assertions = [
       {
-        assertion = (cfg.mapId != null) != fromGit;
-        message = "services.mymaps-mirror: set exactly one of mapId (pull from Google) or repoUrl (follow a git repository).";
+        assertion = lib.count (x: x) [ (cfg.mapId != null) several fromGit ] == 1;
+        message = "services.mymaps-mirror: set exactly one of mapId (one map from Google), maps (several) or repoUrl (follow a git repository).";
       }
     ];
 
@@ -153,19 +182,43 @@ in
               rm -rf repo
               git clone --quiet --depth 1 --branch ${lib.escapeShellArg cfg.branch} ${lib.escapeShellArg cfg.repoUrl} repo
             fi
-            src=repo/${lib.escapeShellArg cfg.dataFile}
-            # Replace atomically, and only when different, so the viewer never
-            # reads a partial file and its "data from" time stays meaningful.
-            if ! cmp -s "$src" www/data/map.geojson; then
-              install -m 0644 "$src" www/data/map.geojson.tmp
-              mv www/data/map.geojson.tmp www/data/map.geojson
-            fi
+            src=repo/${lib.escapeShellArg cfg.dataDir}
+            # Copy each data file atomically, and only when different, so the
+            # viewer never reads a partial file and "data from" stays meaningful.
+            for f in "$src"/*.geojson "$src"/sources.json; do
+              [ -e "$f" ] || continue
+              name=$(basename "$f")
+              if ! cmp -s "$f" "www/data/$name"; then
+                install -m 0644 "$f" "www/data/$name.tmp"
+                mv "www/data/$name.tmp" "www/data/$name"
+              fi
+            done
+            # Drop what the repository no longer has (a removed map, list or overlay).
+            for f in www/data/*.geojson www/data/sources.json; do
+              [ -e "$f" ] || continue
+              [ -e "$src/$(basename "$f")" ] || rm -f "$f"
+            done
           ''
         else
           ''
             mkdir -p www/data
-            exec ${lib.getExe cfg.package} -o www/data/map -f geojson ${lib.escapeShellArgs cfg.exportArgs} -- ${lib.escapeShellArg cfg.mapId}
-          '';
+          ''
+          + lib.optionalString (cfg.overlayFile != null) ''
+            install -m 0644 ${cfg.overlayFile} www/data/overlay.geojson
+          ''
+          + (
+            if several then
+              ''
+                exec ${lib.getExe cfg.package} -o www/data -f geojson ${lib.escapeShellArgs cfg.exportArgs} -- ${
+                  lib.escapeShellArgs (lib.mapAttrsToList (name: id: "${name}=${id}") cfg.maps)
+                }
+              ''
+            else
+              ''
+                rm -f www/data/sources.json
+                exec ${lib.getExe cfg.package} -o www/data/map -f geojson ${lib.escapeShellArgs cfg.exportArgs} -- ${lib.escapeShellArg cfg.mapId}
+              ''
+          );
     };
 
     systemd.timers.mymaps-mirror-pull = {
