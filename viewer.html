@@ -54,6 +54,12 @@
   off: new places are kept in this browser until you download the overlay file
   and save it as data/overlay.geojson.
 
+  Locked data: any data file may be stored encrypted, as FILE.enc (made by
+  mapcrypt-cli.js). The viewer then asks for the key and opens the files in
+  the browser; nothing is sent anywhere. That needs https or localhost. A site
+  whose data is all locked sets MYMAPS_CONFIG.encrypted so that only the .enc
+  files are requested.
+
   Routing (the Route button): add stops from a place's popup, from a search
   result ("Route these"), or by long-pressing the map while the panel is open.
   "Optimise order" solves the visiting order (routing.js); directions and
@@ -172,6 +178,20 @@
   .place-pin { width: 24px; height: 24px; border-radius: 50% 50% 50% 0; transform: rotate(-45deg); background: var(--accent);
                border: 2px solid #fff; box-shadow: 0 1px 4px rgba(0, 0, 0, .45); cursor: grab; }
 
+  /* key prompt */
+  #lock { position: absolute; inset: 0; z-index: 2000; display: grid; place-items: center; padding: 16px;
+          background: rgba(28, 36, 48, .45); }
+  #lock form { width: min(100%, 360px); padding: 18px 18px 16px; }
+  #lock h2 { margin: 0 0 6px; font-size: 18px; }
+  #lock p { margin: 0 0 12px; color: var(--muted); }
+  #lockKey { display: block; width: 100%; box-sizing: border-box; padding: 9px 10px; font: 16px/1.2 var(--mono);
+             border: 1px solid var(--line); border-radius: 6px; }
+  #lock label { display: flex; align-items: center; gap: 7px; margin: 10px 0 12px; color: var(--muted); }
+  #lock .row { display: flex; gap: 8px; }
+  #lock .btn { padding: 7px 14px; }
+  #lockError { color: var(--bad); margin: 10px 0 0; }
+  #lockAgain { margin-left: 8px; border: 0; background: none; padding: 0; color: var(--accent); text-decoration: underline; font-size: 12px; }
+
   #status { max-width: min(80vw, 460px); padding: 7px 11px; }
   #status strong { display: block; font-size: 15px; }
   #status small { color: var(--muted); font-variant-numeric: tabular-nums; }
@@ -217,6 +237,21 @@
   <div id="qerror" class="card" role="alert" hidden></div>
 </div>
 
+<div id="lock" hidden>
+  <form id="lockForm" class="card">
+    <h2 id="lockTitle">This map is locked</h2>
+    <p id="lockText">Enter the key to open it. The key stays on this device.</p>
+    <input id="lockKey" type="password" autocomplete="current-password" aria-labelledby="lockTitle"
+           autocapitalize="off" autocorrect="off" spellcheck="false" required>
+    <label><input id="lockRemember" type="checkbox"> Remember on this device</label>
+    <div class="row">
+      <button class="btn primary" type="submit" id="lockOpen">Unlock</button>
+      <button class="btn" type="button" id="lockSkip" hidden>Not now</button>
+    </div>
+    <p id="lockError" role="alert" hidden></p>
+  </form>
+</div>
+
 <div id="dock">
   <div id="routePanel" class="card" hidden>
     <header><span id="rtitle">Route</span><button id="rhide" class="btn" type="button">Hide</button></header>
@@ -260,6 +295,7 @@
           <select id="pwhich" aria-label="What to export"></select>
           <button id="pdownload" class="btn" type="button">Download</button>
           <button id="pcopy" class="btn" type="button">Copy</button>
+          <label id="pencryptWrap" hidden><input id="pencrypt" type="checkbox"> Locked with the map's key</label>
         </div>
         <p id="pnote" hidden></p>
         <textarea id="pexport" readonly hidden aria-label="Overlay file contents"></textarea>
@@ -284,10 +320,11 @@
     <header><span id="rsummary"></span><button id="routeThese" class="btn" type="button" hidden>Route these</button><button id="rclose" class="btn" type="button">Clear</button></header>
     <div id="rscroll"><table id="rtable"></table></div>
   </div>
-  <div id="status" class="card"><strong>Loading…</strong><small></small></div>
+  <div id="status" class="card"><strong>Loading…</strong><small></small><button id="lockAgain" type="button" hidden>Lock</button></div>
 </div>
 
 <script src="https://cdn.jsdelivr.net/npm/leaflet@1.9.4/dist/leaflet.js"></script>
+<script src="mapcrypt.js"></script>
 <script src="routing.js"></script>
 <script>
 "use strict";
@@ -355,6 +392,11 @@ const good = new Map();      // url -> last copy that loaded and parsed
 let manifestList = null;     // last list of maps read from sources.json
 let manifestOverlays = null; // last list of overlay files read from sources.json
 let severalSources = false;
+const keys = new Map();      // key id (salt and rounds) -> key that has opened a locked file
+let passphrase = null;       // the key as typed, kept for this visit only, to derive keys for other salts
+let rememberKeys = false;
+let lastUnlock = null;       // { key, salt, iterations } of the last file opened; locks exports the same way
+let lockSkipped = false;     // "Not now": carry on without the locked personal maps
 let lastText = null;         // signature of everything fetched; null until the first successful load
 let lastTitle = "";
 let lastChecked = "";
@@ -1394,7 +1436,10 @@ function renderPlaces() {
   if (personal.length > 1) for (const name of personal) which.add(new Option(`Only: ${name}`, name));
   which.value = personal.includes(chosen) ? chosen : "";
   which.hidden = personal.length < 2;
-  $("pdownload").disabled = $("pcopy").disabled = !(here || filed);
+  $("pencryptWrap").hidden = !lastUnlock;            // only once a key has opened something
+  if (!lastUnlock) $("pencrypt").checked = false;
+  $("pdownload").disabled = !(here || filed);
+  $("pcopy").disabled = !(here || filed) || $("pencrypt").checked;      // a locked file is not text
 
   $("pnote").hidden = !placeNote;
   if (placeNote) {
@@ -1453,19 +1498,27 @@ $("pdelete").addEventListener("click", () => {
   localOverlayChanged(`Deleted ${gone.properties.name || "the place"}.`);
 });
 // Where an export belongs: everything replaces the overlay file; one personal map is a file to share or keep apart.
-function exportAdvice(only, verb) {
+function exportAdvice(only, verb, locked = false) {
   return only
-    ? `${verb} “${only}” on its own. To show it in a viewer, add the file to that viewer's overlay files.`
-    : `${verb} Save it as data/overlay.geojson, replacing what is there. Once the viewer finds these places in the file, it drops the copies kept on this device.`;
+    ? `${verb} “${only}” on its own${locked ? ", locked with the map's key" : ""}. To show it in a viewer, add the file to that viewer's overlay files.`
+    : locked
+      ? `${verb} Save it as data/overlay.geojson.enc, and remove any data/overlay.geojson so no unlocked copy is left. Once the viewer finds these places in the file, it drops the copies kept on this device.`
+      : `${verb} Save it as data/overlay.geojson, replacing what is there. Once the viewer finds these places in the file, it drops the copies kept on this device.`;
 }
-$("pdownload").addEventListener("click", () => {
+$("pencrypt").addEventListener("change", renderPlaces);
+$("pdownload").addEventListener("click", async () => {
   const only = $("pwhich").value;
+  const locked = $("pencrypt").checked && lastUnlock;
+  const name = only ? `${only.replace(/[^\p{L}\p{N}]+/gu, "-").replace(/^-|-$/g, "").toLowerCase() || "overlay"}.geojson` : "overlay.geojson";
+  const content = locked
+    ? await MapCrypt.encrypt(new TextEncoder().encode(overlayText(only)), lastUnlock.key, lastUnlock.salt, lastUnlock.iterations)
+    : overlayText(only);
   const link = document.createElement("a");
-  link.href = URL.createObjectURL(new Blob([overlayText(only)], { type: "application/geo+json" }));
-  link.download = only ? `${only.replace(/[^\p{L}\p{N}]+/gu, "-").replace(/^-|-$/g, "").toLowerCase() || "overlay"}.geojson` : "overlay.geojson";
+  link.href = URL.createObjectURL(new Blob([content], { type: locked ? "application/octet-stream" : "application/geo+json" }));
+  link.download = locked ? `${name}.enc` : name;
   link.click();
   setTimeout(() => URL.revokeObjectURL(link.href), 10000);
-  placeNote = { text: exportAdvice(only, "Downloaded.") };
+  placeNote = { text: exportAdvice(only, "Downloaded.", Boolean(locked)) };
   renderPlaces();
 });
 $("pcopy").addEventListener("click", async () => {
@@ -1547,21 +1600,128 @@ function clock(date) {
   return date.toLocaleString([], { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
 }
 
-// One file: its text and parsed content. A failed or half-written download falls
-// back to the last good copy. `optional` files may simply not exist.
+// ---- locked files and the key
+
+class Locked extends Error {
+  constructor(wrong) {
+    super("locked");
+    this.wrong = wrong;
+  }
+}
+
+// Remembered keys live in the browser's own key store and cannot be read back out, only used.
+function keyStore(mode) {
+  return new Promise(resolve => {
+    try {
+      const open = indexedDB.open("mymaps-keys", 1);
+      open.onupgradeneeded = () => open.result.createObjectStore("keys");
+      open.onsuccess = () => resolve(open.result.transaction("keys", mode).objectStore("keys"));
+      open.onerror = () => resolve(null);
+    } catch (err) {
+      resolve(null);
+    }
+  });
+}
+
+async function keyRequest(mode, action) {
+  const store = await keyStore(mode);
+  if (!store) return null;
+  return new Promise(resolve => {
+    const request = action(store);
+    request.onsuccess = () => resolve(request.result ?? null);
+    request.onerror = () => resolve(null);
+  });
+}
+
+// The readable content of a locked file, or a Locked error if we have no key that opens it.
+async function openLocked(bytes) {
+  const header = MapCrypt.readHeader(bytes);
+  let key = keys.get(header.id);
+  let typed = false;
+  if (!key && passphrase !== null) {
+    key = await MapCrypt.deriveKey(passphrase, header.salt, header.iterations);
+    typed = true;
+  }
+  if (!key) key = await keyRequest("readonly", store => store.get(header.id));
+  if (!key) throw new Locked(false);
+  try {
+    const plain = await MapCrypt.decrypt(bytes, key);
+    keys.set(header.id, key);
+    if (typed && rememberKeys) keyRequest("readwrite", store => store.put(key, header.id));
+    lastUnlock = { key, salt: header.salt, iterations: header.iterations };
+    return plain;
+  } catch (err) {
+    if (!(err instanceof MapCrypt.WrongKey)) throw err;
+    keys.delete(header.id);
+    if (!typed) keyRequest("readwrite", store => store.delete(header.id));    // a remembered key that no longer fits
+    throw new Locked(typed);
+  }
+}
+
+function showLock({ wrong, canSkip }) {
+  $("lockTitle").textContent = canSkip ? "Your places are locked" : "This map is locked";
+  $("lockText").textContent = canSkip
+    ? "Enter the key to show your personal maps. The key stays on this device."
+    : "Enter the key to open it. The key stays on this device.";
+  $("lockSkip").hidden = !canSkip;
+  $("lockOpen").disabled = false;
+  $("lockOpen").textContent = "Unlock";
+  $("lockError").hidden = !wrong;
+  if (wrong) $("lockError").textContent = "That key did not open it. Check it and try again.";
+  if ($("lock").hidden) {
+    $("lock").hidden = false;
+    $("lockKey").value = "";
+    $("lockKey").focus();
+  } else if (wrong) {
+    $("lockKey").select();
+  }
+}
+
+$("lockForm").addEventListener("submit", e => {
+  e.preventDefault();
+  passphrase = $("lockKey").value;
+  rememberKeys = $("lockRemember").checked;
+  $("lockOpen").disabled = true;
+  $("lockOpen").textContent = "Unlocking…";
+  $("lockError").hidden = true;
+  load();
+});
+$("lockSkip").addEventListener("click", () => {
+  lockSkipped = true;
+  $("lock").hidden = true;
+  load();
+});
+$("lockAgain").addEventListener("click", async () => {
+  await keyRequest("readwrite", store => store.clear());     // forget remembered keys, then start over locked
+  location.reload();
+});
+
+// One file: its text and parsed content, opened with the key if it is stored
+// locked. A failed or half-written download falls back to the last good copy.
+// `optional` files may simply not exist. A file we cannot open yet comes back
+// as { locked: true }.
 async function getFile(url, optional = false) {
   try {
-    const res = await fetch(url, { cache: "no-cache" });
+    let locked = Boolean(CONFIG.encrypted);
+    let res = await fetch(locked ? `${url}.enc` : url, { cache: "no-cache" });
+    if (res.status === 404 && !locked) {
+      const other = await fetch(`${url}.enc`, { cache: "no-cache" });       // perhaps only a locked copy exists
+      if (other.ok) {
+        res = other;
+        locked = true;
+      }
+    }
     if (res.status === 404 && optional) {
       good.delete(url);
       return null;
     }
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    const text = await res.text();
+    const text = locked ? new TextDecoder().decode(await openLocked(new Uint8Array(await res.arrayBuffer()))) : await res.text();
     const file = { text, doc: JSON.parse(text), modified: res.headers.get("Last-Modified") };
     good.set(url, file);
     return file;
   } catch (err) {
+    if (err instanceof Locked) return { locked: true, wrong: err.wrong };
     const kept = good.get(url);
     return kept ? { ...kept, error: err.message } : { error: err.message };
   }
@@ -1572,20 +1732,18 @@ async function getFile(url, optional = false) {
 // Overlays: the same order of precedence, with the list under "overlays" in
 // sources.json, which you maintain by hand.
 async function resolveSources() {
-  try {
-    const res = await fetch(MANIFEST_URL, { cache: "no-cache" });
-    if (res.ok) {
-      const manifest = await res.json();
-      const folder = MANIFEST_URL.replace(/[^/]*$/, "");
-      const list = (manifest.sources || []).filter(src => src && typeof src.file === "string")
-        .map(src => ({ url: folder + src.file, label: src.label, name: src.name }));
-      manifestList = list.length ? list : null;
-      const extra = (manifest.overlays || []).filter(file => typeof file === "string").map(file => folder + file);
-      manifestOverlays = extra.length ? extra : null;
-    } else if (res.status === 404) {
-      manifestList = manifestOverlays = null;
-    }
-  } catch (err) { /* keep whatever lists we had */ }
+  const file = await getFile(MANIFEST_URL, true);
+  if (file && file.locked) return { locked: file };
+  if (file === null) {
+    manifestList = manifestOverlays = null;            // no list: a single map
+  } else if (file.doc && !file.error) {
+    const folder = MANIFEST_URL.replace(/[^/]*$/, "");
+    const list = (file.doc.sources || []).filter(src => src && typeof src.file === "string")
+      .map(src => ({ url: folder + src.file, label: src.label, name: src.name }));
+    manifestList = list.length ? list : null;
+    const extra = (file.doc.overlays || []).filter(name => typeof name === "string").map(name => folder + name);
+    manifestOverlays = extra.length ? extra : null;
+  }                                                    // on any other failure keep the lists we had
 
   const asList = setting => (Array.isArray(setting) ? setting : String(setting).split(",").map(u => u.trim()).filter(Boolean));
   const named = asList(DATA_SETTING);
@@ -1609,11 +1767,30 @@ function rebuild(fit) {
 }
 
 async function load() {
-  const { maps: sources, overlays } = await resolveSources();
+  const resolved = await resolveSources();
+  if (resolved.locked) {
+    passphrase = resolved.locked.wrong ? null : passphrase;
+    return showLock({ wrong: resolved.locked.wrong, canSkip: false });
+  }
+  const { maps: sources, overlays } = resolved;
   const [files, overlayFiles] = await Promise.all([
     Promise.all(sources.map(src => getFile(src.url))),
     Promise.all(overlays.map(url => getFile(url, true))),
   ]);
+
+  // Anything we could not open? Maps must be opened to go on; personal maps can be left for later.
+  const lockedMaps = files.filter(file => file.locked);
+  const lockedOverlays = overlayFiles.filter(file => file && file.locked);
+  const wrong = [...lockedMaps, ...lockedOverlays].some(file => file.wrong);
+  if (wrong) passphrase = null;
+  if (lockedMaps.length || (lockedOverlays.length && !lockSkipped)) {
+    showLock({ wrong, canSkip: !lockedMaps.length });
+    if (lockedMaps.length) return;
+  } else {
+    $("lock").hidden = true;
+  }
+  $("lockAgain").hidden = !lastUnlock;
+
   const problems = [];
   const loaded = [];
   sources.forEach((src, i) => {

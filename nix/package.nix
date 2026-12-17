@@ -15,13 +15,18 @@ stdenvNoCC.mkDerivation {
       ../mymaps_export.py
       ../viewer.html
       ../routing.js
+      ../mapcrypt.js
+      ../mapcrypt-cli.js
       ../tests
       ../.github/assemble_site.py
     ];
   };
 
-  # python3 here is what patchShebangs points mymaps-export at.
-  buildInputs = [ python3 ];
+  # python3 and nodejs here are what patchShebangs points the two commands at.
+  buildInputs = [
+    python3
+    nodejs
+  ];
   nativeCheckInputs = [ nodejs ];
 
   dontConfigure = true;
@@ -40,6 +45,12 @@ stdenvNoCC.mkDerivation {
     install -Dm755 mymaps_export.py $out/bin/mymaps-export
     install -Dm644 viewer.html $out/share/mymaps-mirror/web/index.html
     install -Dm644 routing.js $out/share/mymaps-mirror/web/routing.js
+    install -Dm644 mapcrypt.js $out/share/mymaps-mirror/web/mapcrypt.js
+    # mapcrypt-cli.js loads mapcrypt.js from beside itself.
+    install -Dm644 mapcrypt.js $out/libexec/mymaps-mirror/mapcrypt.js
+    install -Dm755 mapcrypt-cli.js $out/libexec/mymaps-mirror/mapcrypt-cli.js
+    mkdir -p $out/bin
+    ln -s $out/libexec/mymaps-mirror/mapcrypt-cli.js $out/bin/mapcrypt
     runHook postInstall
   '';
 

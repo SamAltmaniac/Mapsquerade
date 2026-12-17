@@ -9,6 +9,11 @@
 #
 # Your own places (the overlay) are never written by a pull: with repoUrl they
 # come from data/overlay.geojson in the repository, otherwise from overlayFile.
+#
+# A repository that holds its data locked (FILE.enc) is followed as it is: the
+# viewer asks for the key, which browsers only allow on https or localhost.
+# Give keyFile to have this machine open the data instead, so the viewer it
+# serves needs no key.
 {
   config,
   lib,
@@ -100,6 +105,18 @@ in
       description = "Branch of {option}`repoUrl` to follow.";
     };
 
+    keyFile = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      example = "/run/secrets/maps-key";
+      description = ''
+        File holding the key for a repository whose data is locked. With it,
+        the data is opened on this machine after each update and served
+        readable. Keep the file out of the Nix store. Only used with
+        {option}`repoUrl`.
+      '';
+    };
+
     dataDir = lib.mkOption {
       type = lib.types.str;
       default = "data";
@@ -167,9 +184,14 @@ in
         pkgs.diffutils
       ];
       environment.HOME = stateDir;
-      serviceConfig = common // {
-        Type = "oneshot";
-      };
+      serviceConfig =
+        common
+        // {
+          Type = "oneshot";
+        }
+        // lib.optionalAttrs (fromGit && cfg.keyFile != null) {
+          LoadCredential = "maps-key:${cfg.keyFile}";
+        };
       script =
         if fromGit then
           ''
@@ -185,7 +207,7 @@ in
             src=repo/${lib.escapeShellArg cfg.dataDir}
             # Copy each data file atomically, and only when different, so the
             # viewer never reads a partial file and "data from" stays meaningful.
-            for f in "$src"/*.geojson "$src"/sources.json; do
+            for f in "$src"/*.geojson "$src"/sources.json "$src"/*.geojson.enc "$src"/sources.json.enc; do
               [ -e "$f" ] || continue
               name=$(basename "$f")
               if ! cmp -s "$f" "www/data/$name"; then
@@ -193,10 +215,18 @@ in
                 mv "www/data/$name.tmp" "www/data/$name"
               fi
             done
-            # Drop what the repository no longer has (a removed map, list or overlay).
-            for f in www/data/*.geojson www/data/sources.json; do
+          ''
+          + lib.optionalString (cfg.keyFile != null) ''
+            # Open locked data here, so the viewer served from this machine needs no key.
+            MAPS_KEY="$(cat "$CREDENTIALS_DIRECTORY/maps-key")" ${cfg.package}/bin/mapcrypt unseal www/data
+          ''
+          + ''
+            # Drop what the repository no longer has (a removed map, list or overlay),
+            # in either its readable or its locked form.
+            for f in www/data/*.geojson www/data/sources.json www/data/*.enc; do
               [ -e "$f" ] || continue
-              [ -e "$src/$(basename "$f")" ] || rm -f "$f"
+              name=$(basename "$f")
+              [ -e "$src/$name" ] || [ -e "$src/$name.enc" ] || rm -f "$f"
             done
           ''
         else

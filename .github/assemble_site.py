@@ -5,8 +5,13 @@
 
 A Pages site is public, so your personal maps (data/overlay.geojson and any
 file listed under "overlays" in data/sources.json) are left out unless the
-environment variable PUBLISH_PERSONAL_MAPS is "true". Places saved in a
-phone's browser are not affected either way: they never leave the phone.
+environment variable PUBLISH_PERSONAL_MAPS is "true". Copies that are already
+locked (FILE.enc) are always included: they cannot be read without the key.
+Places saved in a phone's browser are not affected either way: they never
+leave the phone.
+
+To lock the whole site behind a key, run `node mapcrypt-cli.js site FOLDER`
+on the result.
 """
 
 import json
@@ -32,14 +37,15 @@ def personal_files(data: Path) -> list[Path]:
 def assemble(out: Path, include_personal: bool) -> list[str]:
     if out.exists() and any(out.iterdir()):
         # Only ever clear a folder this script built before.
-        if not ((out / "index.html").is_file() and (out / "routing.js").is_file() and (out / "data").is_dir()):
+        if not ((out / "index.html").is_file() and (out / "routing.js").is_file() and (out / "data").is_dir()):  # noqa: E501
             raise SystemExit(f"error: {out} already exists and is not a previous build; choose another folder")
         if (out / "viewer.html").exists() or (out / ".git").exists():
             raise SystemExit(f"error: {out} looks like the repository itself; choose another folder")
         shutil.rmtree(out)
     out.mkdir(parents=True, exist_ok=True)
     shutil.copy(REPO / "viewer.html", out / "index.html")
-    shutil.copy(REPO / "routing.js", out / "routing.js")
+    for name in ("routing.js", "mapcrypt.js"):
+        shutil.copy(REPO / name, out / name)
     data = out / "data"
     if (REPO / "data").is_dir():
         shutil.copytree(REPO / "data", data, ignore=shutil.ignore_patterns(".*", "*.tmp"))

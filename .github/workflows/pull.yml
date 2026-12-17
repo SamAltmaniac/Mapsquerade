@@ -1,12 +1,20 @@
 name: Pull map data
 
 # Exports the map data on a schedule and commits data/ when it changed.
-# Needs one repository variable, MAP_ID (Settings > Secrets and variables >
-# Actions > Variables):
+#
+# Which map: MAP_ID, as a repository variable or, to keep it out of sight, as a
+# repository secret (Settings > Secrets and variables > Actions):
 #   one map:       the "mid=" value from the map's link
 #   several maps:  name=ID pairs separated by spaces or new lines,
 #                  e.g.  cafes=1AbC...  rides=1XyZ...
-# data/overlay.geojson (your own places) is never written or committed here.
+#
+# Locked data: if the repository secret MAPS_KEY is set, everything in data/ is
+# committed encrypted with that key (FILE.enc) and never in readable form, so
+# the repository can be public. The export's own output is then hidden too,
+# because the logs of a public repository are public.
+#
+# Without MAPS_KEY, data/overlay.geojson (your own places) is never written or
+# committed here.
 
 on:
   schedule:
@@ -26,30 +34,52 @@ jobs:
     timeout-minutes: 5
     outputs:
       changed: ${{ steps.commit.outputs.changed }}
+    env:
+      MAP_ID: ${{ secrets.MAP_ID || vars.MAP_ID }}
+      MAPS_KEY: ${{ secrets.MAPS_KEY }}
     steps:
       - uses: actions/checkout@v6
+
+      - name: Check the settings
+        run: |
+          if [ -z "$MAP_ID" ]; then
+            echo "::error::Set MAP_ID as a repository variable or secret (Settings > Secrets and variables > Actions)."
+            exit 1
+          fi
+
+      # A wrong key stops the run here, before anything could be locked again under it.
+      - name: Open the locked data
+        if: env.MAPS_KEY != ''
+        run: node mapcrypt-cli.js unseal data
 
       - name: Export the map data
         id: export
         continue-on-error: true # commit the maps that did update even if one failed
-        env:
-          MAP_ID: ${{ vars.MAP_ID }}
         run: |
-          if [ -z "$MAP_ID" ]; then
-            echo "::error::Set the MAP_ID repository variable (Settings > Secrets and variables > Actions > Variables)."
-            exit 1
-          fi
           set -- $MAP_ID
           if [ "$#" -eq 1 ] && [ "${1#*=}" = "$1" ]; then
-            python3 mymaps_export.py -o data/map -f both --styles -- "$1"
+            set -- -o data/map -f both --styles -- "$1"
           else
-            python3 mymaps_export.py -o data -f both --styles -- "$@"
+            set -- -o data -f both --styles -- "$@"
           fi
+          if [ -n "$MAPS_KEY" ]; then
+            python3 mymaps_export.py "$@" > /dev/null 2>&1 || { echo "The export failed. Its output is hidden because the data is locked."; exit 1; }
+          else
+            python3 mymaps_export.py "$@"
+          fi
+
+      - name: Lock the data again
+        if: env.MAPS_KEY != ''
+        run: node mapcrypt-cli.js seal data
 
       - name: Commit if the data changed
         id: commit
         run: |
-          git add -- data ':(exclude)data/overlay.geojson'
+          if [ -n "$MAPS_KEY" ]; then
+            git add --all -- data
+          else
+            git add -- data ':(exclude)data/overlay.geojson'
+          fi
           if git diff --cached --quiet; then
             echo "Map data unchanged; nothing to commit."
             exit 0
@@ -77,3 +107,4 @@ jobs:
       pages: write
       id-token: write
     uses: ./.github/workflows/pages.yml
+    secrets: inherit

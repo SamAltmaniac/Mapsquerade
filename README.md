@@ -16,6 +16,7 @@ it that works without Google:
 ```
 mymaps_export.py            exporter (Python 3, standard library only)
 viewer.html, routing.js     viewer (static files, no build step)
+mapcrypt.js, mapcrypt-cli.js  locking data with a key (viewer and command line)
 data/                       map.geojson and map.csv, written by the exporter
 data/overlay.geojson        your own places; no pull ever writes this
 tests/                      exporter and routing tests
@@ -273,8 +274,59 @@ A Pages site is public: anyone who has the address can open it. So:
   uploaded anywhere. They show on that phone only, until you export them.
 - On GitHub's free plan, Pages is only offered for public repositories.
 
-If the map should stay private, serve it from your own machine instead (the
-NixOS module below) and reach it over a private network such as a VPN.
+To keep the data unreadable even though the site and the repository are
+public, lock it with a key (next section). Or serve it from your own machine
+instead (the NixOS module below) and reach it over a private network.
+
+### Locking the data with a key
+
+Add a repository **secret** named `MAPS_KEY` (Settings > Secrets and variables
+> Actions > Secrets) holding a long passphrase. From then on:
+
+- **The repository holds only locked data.** The pull commits every file in
+  `data/` encrypted, as `map.geojson.enc` and so on, and never in readable
+  form. A file that has not changed keeps the same locked copy, so there is
+  still one commit per real change. The export's output is kept out of the run
+  logs, which are public in a public repository.
+- **The site asks for the key.** It serves only locked files, and the viewer
+  shows nothing until the key is entered. The data is opened in the browser;
+  the key is not sent anywhere. "Remember on this device" keeps a key the
+  browser can use but not reveal, and **Lock** forgets it.
+- **Your personal maps are locked the same way.** In **My places**, tick
+  "Locked with the map's key" before downloading, and commit the file as
+  `data/overlay.geojson.enc`. Locked personal maps are always published,
+  whatever `PUBLISH_PERSONAL_MAPS` says.
+
+This is what makes a public repository workable. Things that stay visible to
+anyone: the code, the names and sizes of the data files (including the short
+names you gave your maps), and when they changed. Put `MAP_ID` in a secret
+rather than a variable if the map's identity should stay out of sight too.
+
+What to know before relying on it:
+
+- **The key is the whole protection.** Anyone can download the locked files
+  and try keys for as long as they like, with nothing to slow them down but
+  the key's own strength. Use a long passphrase, such as five or more random
+  words. (AES-256-GCM, with the key derived by PBKDF2-SHA-256, 600,000 rounds.)
+- **History keeps what was committed.** Data committed readable before the
+  key was set stays readable in the git history. Set `MAPS_KEY` before the
+  first pull, or start a fresh repository.
+- **Changing the key** does not re-lock old commits. To change it:
+  `MAPS_KEY=old node mapcrypt-cli.js unseal data`, then
+  `MAPS_KEY=new node mapcrypt-cli.js seal data`, commit, and update the secret.
+- **Places added on a phone** sit unlocked in that phone's browser storage
+  until you export them.
+- **Unlocking needs https or localhost.** Browsers do not offer encryption to
+  pages on plain http addresses.
+
+To work on locked data on your own machine: `node mapcrypt-cli.js unseal data`
+opens everything, `seal data` locks it again and removes the readable copies.
+The key comes from `MAPS_KEY` or is asked for. `encrypt` and `decrypt` do
+single files.
+
+A repository can also stay readable while only the site is locked: with
+`MAPS_KEY` set and readable files in `data/`, the Pages workflow locks the
+copies it publishes. That only helps if the repository itself is private.
 
 ### NixOS
 
@@ -301,7 +353,9 @@ This serves the viewer at <http://localhost:8080/> and updates the data
 hourly. Options: `interval`, `port`, `listenAddress`, `openFirewall`,
 `branch`, `dataDir`, `exportArgs`, `package` (see `nix/module.nix`).
 `repoUrl` must be readable without credentials, and with it the overlay is the
-repository's `data/overlay.geojson`. State lives in
+repository's `data/overlay.geojson`. If the repository's data is locked, set
+`keyFile` to a file holding the key and the machine opens the data itself;
+without it the viewer asks for the key, which only works on localhost or https. State lives in
 `/var/lib/mymaps-mirror`; `systemctl start mymaps-mirror-pull` updates now.
 
 There is no `flake.lock` yet: run `nix flake lock` once and commit it.

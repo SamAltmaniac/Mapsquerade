@@ -29,14 +29,16 @@ class AssembleSite(unittest.TestCase):
         (self.repo / "data").mkdir(parents=True)
         (self.repo / "viewer.html").write_text("<!doctype html><title>viewer</title>")
         (self.repo / "routing.js").write_text("// routing")
+        (self.repo / "mapcrypt.js").write_text("// crypto")
         data = self.repo / "data"
         (data / ".gitkeep").write_text("")
         (data / "cafes.geojson").write_text('{"type": "FeatureCollection", "features": []}')
         (data / "overlay.geojson").write_text('{"type": "FeatureCollection", "features": [{"private": 1}]}')
         (data / "family.geojson").write_text('{"type": "FeatureCollection", "features": [{"private": 2}]}')
+        (data / "work.geojson.enc").write_bytes(b"MYMAPS1\n locked elsewhere")
         (data / "sources.json").write_text(json.dumps({
             "sources": [{"file": "cafes.geojson", "label": "cafes", "name": "Cafes"}],
-            "overlays": ["overlay.geojson", "family.geojson", "../viewer.html", "missing.geojson"],
+            "overlays": ["overlay.geojson", "family.geojson", "work.geojson", "../viewer.html", "missing.geojson"],
         }))
         self.real_repo, site.REPO = site.REPO, self.repo
         self.addCleanup(setattr, site, "REPO", self.real_repo)
@@ -48,7 +50,9 @@ class AssembleSite(unittest.TestCase):
     def test_personal_maps_are_left_out_by_default(self):
         left_out = site.assemble(self.out, include_personal=False)
         self.assertEqual(sorted(left_out), ["family.geojson", "overlay.geojson"])
-        self.assertEqual(self.files(), ["data/cafes.geojson", "data/sources.json", "index.html", "routing.js"])
+        # A personal map that is already locked is published: it is unreadable without the key.
+        self.assertEqual(self.files(), ["data/cafes.geojson", "data/sources.json", "data/work.geojson.enc",
+                                        "index.html", "mapcrypt.js", "routing.js"])
         self.assertEqual((self.out / "index.html").read_text(), (self.repo / "viewer.html").read_text())
         # The repository's own copies are untouched.
         self.assertTrue((self.repo / "data" / "overlay.geojson").is_file())
@@ -57,7 +61,8 @@ class AssembleSite(unittest.TestCase):
     def test_personal_maps_can_be_included(self):
         self.assertEqual(site.assemble(self.out, include_personal=True), [])
         self.assertEqual(self.files(), ["data/cafes.geojson", "data/family.geojson", "data/overlay.geojson",
-                                        "data/sources.json", "index.html", "routing.js"])
+                                        "data/sources.json", "data/work.geojson.enc", "index.html", "mapcrypt.js",
+                                        "routing.js"])
 
     def test_rebuilding_replaces_a_previous_build_only(self):
         site.assemble(self.out, include_personal=True)

@@ -7,12 +7,18 @@ name: Publish viewer
 #
 # A Pages site is public. Your personal maps are left out of it unless you
 # also set the repository variable PUBLISH_PERSONAL_MAPS = true.
+#
+# If the repository secret MAPS_KEY is set, every data file on the site is
+# encrypted with it and the page asks for the key before showing anything.
 
 on:
   push:
     branches: [main]
   workflow_dispatch:
   workflow_call: # the pull workflow calls this after committing new data
+    secrets:
+      MAPS_KEY:
+        required: false
 
 permissions:
   contents: read
@@ -31,6 +37,8 @@ jobs:
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
+    env:
+      MAPS_KEY: ${{ secrets.MAPS_KEY }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -40,6 +48,10 @@ jobs:
         env:
           PUBLISH_PERSONAL_MAPS: ${{ vars.PUBLISH_PERSONAL_MAPS }}
         run: python3 .github/assemble_site.py _site
+
+      - name: Lock the site with the key
+        if: env.MAPS_KEY != ''
+        run: node mapcrypt-cli.js site _site
 
       - uses: actions/upload-pages-artifact@v4
         with:
