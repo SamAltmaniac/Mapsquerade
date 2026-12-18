@@ -50,7 +50,7 @@
   // The salt for a site, from any stable name for it. It is not secret; it only
   // has to stay the same between builds so a remembered key keeps working.
   async function saltFor(id) {
-    const digest = await platform().subtle.digest("SHA-256", utf8(`mymaps-mirror salt: ${id}`));
+    const digest = await platform().subtle.digest("SHA-256", utf8(`mapsquerade salt: ${id}`));
     return new Uint8Array(digest).slice(0, 16);
   }
 

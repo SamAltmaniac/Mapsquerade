@@ -16,8 +16,8 @@
     in
     {
       packages = forAllSystems (pkgs: rec {
-        mymaps-mirror = pkgs.callPackage ./nix/package.nix { };
-        default = mymaps-mirror;
+        mapsquerade = pkgs.callPackage ./nix/package.nix { };
+        default = mapsquerade;
       });
 
       # `nix flake check` builds the package, which runs both test suites.

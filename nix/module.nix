@@ -22,15 +22,15 @@
 }:
 
 let
-  cfg = config.services.mymaps-mirror;
-  stateDir = "/var/lib/mymaps-mirror";
+  cfg = config.services.mapsquerade;
+  stateDir = "/var/lib/mapsquerade";
   fromGit = cfg.repoUrl != null;
   several = cfg.maps != { };
 
   common = {
-    User = "mymaps-mirror";
-    Group = "mymaps-mirror";
-    StateDirectory = "mymaps-mirror";
+    User = "mapsquerade";
+    Group = "mapsquerade";
+    StateDirectory = "mapsquerade";
     WorkingDirectory = stateDir;
     NoNewPrivileges = true;
     PrivateTmp = true;
@@ -44,7 +44,7 @@ let
   };
 in
 {
-  options.services.mymaps-mirror = {
+  options.services.mapsquerade = {
     enable = lib.mkEnableOption "a local mirror and web viewer for a public Google My Maps map";
 
     package = lib.mkOption {
@@ -91,7 +91,7 @@ in
     repoUrl = lib.mkOption {
       type = lib.types.nullOr lib.types.str;
       default = null;
-      example = "https://github.com/example/mymaps-mirror.git";
+      example = "https://github.com/example/mapsquerade.git";
       description = ''
         Git repository to take the data from instead of asking Google: the one
         whose scheduled GitHub Actions workflow commits the map data.
@@ -164,18 +164,18 @@ in
     assertions = [
       {
         assertion = lib.count (x: x) [ (cfg.mapId != null) several fromGit ] == 1;
-        message = "services.mymaps-mirror: set exactly one of mapId (one map from Google), maps (several) or repoUrl (follow a git repository).";
+        message = "services.mapsquerade: set exactly one of mapId (one map from Google), maps (several) or repoUrl (follow a git repository).";
       }
     ];
 
-    users.users.mymaps-mirror = {
+    users.users.mapsquerade = {
       isSystemUser = true;
-      group = "mymaps-mirror";
+      group = "mapsquerade";
       home = stateDir;
     };
-    users.groups.mymaps-mirror = { };
+    users.groups.mapsquerade = { };
 
-    systemd.services.mymaps-mirror-pull = {
+    systemd.services.mapsquerade-pull = {
       description = "Update the local copy of the My Maps data";
       wants = [ "network-online.target" ];
       after = [ "network-online.target" ];
@@ -251,7 +251,7 @@ in
           );
     };
 
-    systemd.timers.mymaps-mirror-pull = {
+    systemd.timers.mapsquerade-pull = {
       wantedBy = [ "timers.target" ];
       timerConfig = {
         OnCalendar = cfg.interval;
@@ -260,14 +260,14 @@ in
       };
     };
 
-    systemd.services.mymaps-mirror-web = {
+    systemd.services.mapsquerade-web = {
       description = "Serve the My Maps viewer";
       wantedBy = [ "multi-user.target" ];
       # Fetch data whenever the viewer starts, without making it wait for the network.
-      wants = [ "mymaps-mirror-pull.service" ];
+      wants = [ "mapsquerade-pull.service" ];
       preStart = ''
         mkdir -p www/data
-        for f in ${cfg.package}/share/mymaps-mirror/web/*; do
+        for f in ${cfg.package}/share/mapsquerade/web/*; do
           ln -sfn "$f" www/
         done
       '';

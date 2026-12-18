@@ -40,20 +40,22 @@ jobs:
     steps:
       - uses: actions/checkout@v6
 
+      # Until MAP_ID is set there is nothing to do, so the hourly runs pass quietly instead of failing.
       - name: Check the settings
         run: |
           if [ -z "$MAP_ID" ]; then
-            echo "::error::Set MAP_ID as a repository variable or secret (Settings > Secrets and variables > Actions)."
-            exit 1
+            echo "::notice::Nothing pulled: set MAP_ID as a repository variable or secret (Settings > Secrets and variables > Actions)."
+            echo "NOT_SET_UP=1" >> "$GITHUB_ENV"
           fi
 
       # A wrong key stops the run here, before anything could be locked again under it.
       - name: Open the locked data
-        if: env.MAPS_KEY != ''
+        if: env.NOT_SET_UP != '1' && env.MAPS_KEY != ''
         run: node mapcrypt-cli.js unseal data
 
       - name: Export the map data
         id: export
+        if: env.NOT_SET_UP != '1'
         continue-on-error: true # commit the maps that did update even if one failed
         run: |
           set -- $MAP_ID
@@ -69,11 +71,12 @@ jobs:
           fi
 
       - name: Lock the data again
-        if: env.MAPS_KEY != ''
+        if: env.NOT_SET_UP != '1' && env.MAPS_KEY != ''
         run: node mapcrypt-cli.js seal data
 
       - name: Commit if the data changed
         id: commit
+        if: env.NOT_SET_UP != '1'
         run: |
           if [ -n "$MAPS_KEY" ]; then
             git add --all -- data

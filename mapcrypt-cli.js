@@ -17,7 +17,7 @@
  * Use a long one: locked files can be downloaded and guessed at offline.
  *
  * The salt comes from MAPS_SALT_ID, else GITHUB_REPOSITORY, else the fixed
- * name "mymaps-mirror". It is not secret. Keeping it the same between builds
+ * name "mapsquerade". It is not secret. Keeping it the same between builds
  * lets a phone that remembered the key go on opening the site.
  */
 "use strict";
@@ -67,7 +67,7 @@ function iterations() {
 
 async function siteKey(confirm, passphrase) {
   const rounds = iterations();
-  const salt = await MapCrypt.saltFor(process.env.MAPS_SALT_ID || process.env.GITHUB_REPOSITORY || "mymaps-mirror");
+  const salt = await MapCrypt.saltFor(process.env.MAPS_SALT_ID || process.env.GITHUB_REPOSITORY || "mapsquerade");
   return { key: await MapCrypt.deriveKey(passphrase ?? await readKey(confirm), salt, rounds), salt, rounds };
 }
 

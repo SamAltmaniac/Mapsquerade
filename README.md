@@ -1,6 +1,7 @@
-# mymaps-mirror
+# Mapsquerade
 
-Keeps a local copy of a public Google My Maps map and gives you a viewer for
+A public Google My Maps map, wearing your own places on top and kept behind
+a key if you like. It keeps a local copy of the map and gives you a viewer for
 it that works without Google:
 
 - **Exporter** (`mymaps_export.py`): map link or ID in, GeoJSON and CSV out.
@@ -194,8 +195,8 @@ says so. There is no live traffic.
 
 ### What the viewer loads from the internet
 
-Leaflet and sql.js from jsDelivr, map tiles from OpenStreetMap, and routing as
-above. Without sql.js, plain-word search still works. Map content is treated
+Leaflet and sql.js from jsDelivr, street map tiles from OpenStreetMap's own
+tile server, and routing as above. Without sql.js, plain-word search still works. Map content is treated
 as untrusted and shown as text, never as HTML.
 
 The data is re-checked every 5 minutes (`?refresh=SECONDS`) and redrawn only
@@ -240,7 +241,7 @@ change history.
 
 1. In the repository: Settings > Secrets and variables > Actions > Variables,
    add `MAP_ID`: one map ID, or for several maps `name=ID` pairs separated by
-   spaces or new lines.
+   spaces or new lines. Until it is set, the scheduled runs do nothing.
 2. Settings > Actions > General > Workflow permissions: allow read and write.
 3. Actions > Pull map data > Run workflow, to do the first pull.
 
@@ -332,12 +333,12 @@ copies it publishes. That only helps if the repository itself is private.
 
 ```nix
 {
-  inputs.mymaps-mirror.url = "github:OWNER/REPO";
+  inputs.mapsquerade.url = "github:OWNER/REPO";
 
   # in your system's modules:
-  imports = [ inputs.mymaps-mirror.nixosModules.default ];
+  imports = [ inputs.mapsquerade.nixosModules.default ];
 
-  services.mymaps-mirror = {
+  services.mapsquerade = {
     enable = true;
     # Either follow the repository that the workflow above keeps current ...
     repoUrl = "https://github.com/OWNER/REPO.git";
@@ -356,7 +357,7 @@ hourly. Options: `interval`, `port`, `listenAddress`, `openFirewall`,
 repository's `data/overlay.geojson`. If the repository's data is locked, set
 `keyFile` to a file holding the key and the machine opens the data itself;
 without it the viewer asks for the key, which only works on localhost or https. State lives in
-`/var/lib/mymaps-mirror`; `systemctl start mymaps-mirror-pull` updates now.
+`/var/lib/mapsquerade`; `systemctl start mapsquerade-pull` updates now.
 
 There is no `flake.lock` yet: run `nix flake lock` once and commit it.
 `nix build` gives `mymaps-export` on its own; `nix flake check` runs the tests.
@@ -364,7 +365,7 @@ There is no `flake.lock` yet: run `nix flake lock` once and commit it.
 ### Anything else
 
 ```cron
-17 * * * * cd "$HOME/mymaps-mirror" && python3 mymaps_export.py MAP_ID -o data/map --styles >> pull.log 2>&1
+17 * * * * cd "$HOME/mapsquerade" && python3 mymaps_export.py MAP_ID -o data/map --styles >> pull.log 2>&1
 ```
 
 ## Tests
