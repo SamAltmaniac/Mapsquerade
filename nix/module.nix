@@ -149,7 +149,7 @@ in
 
     port = lib.mkOption {
       type = lib.types.port;
-      default = 8080;
+      default = 6969;
       description = "Port the viewer listens on.";
     };
 

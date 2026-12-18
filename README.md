@@ -31,10 +31,10 @@ flake.nix, nix/             package and NixOS module
 
 ```sh
 python3 mymaps_export.py MAP_ID_OR_URL -o data/map --styles
-python3 -m http.server 8080 --bind 127.0.0.1
+python3 -m http.server 6969 --bind 127.0.0.1
 ```
 
-Open <http://localhost:8080/viewer.html>. `MAP_ID_OR_URL` is the map's share
+Open <http://localhost:6969/viewer.html>. `MAP_ID_OR_URL` is the map's share
 link or the `mid=` value from it; the map must be shared as "Anyone with the
 link". The page has to be served over HTTP: opened as a file it cannot load
 the data.
@@ -350,7 +350,7 @@ copies it publishes. That only helps if the repository itself is private.
 }
 ```
 
-This serves the viewer at <http://localhost:8080/> and updates the data
+This serves the viewer at <http://localhost:6969/> and updates the data
 hourly. Options: `interval`, `port`, `listenAddress`, `openFirewall`,
 `branch`, `dataDir`, `exportArgs`, `package` (see `nix/module.nix`).
 `repoUrl` must be readable without credentials, and with it the overlay is the
